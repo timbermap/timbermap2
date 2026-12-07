@@ -1,0 +1,33 @@
+{
+  "model_id": "86c5d286-080d-4c97-9222-1528ce015e52",
+  "name": "UPM NIR - Conteo",
+  "slug": "upm-nir-conteo",
+  "pipeline_type": "blob_detection",
+  "runner": "workers/ml/runners/blob_detection.py",
+  "gcs_weights_prefix": "models/86c5d286-080d-4c97-9222-1528ce015e52/",
+  "is_free": false,
+  "is_public": false,
+  "required_gsd_cm": 10,
+  "min_bands": 3,
+  "image_type_note": "3-band false-color NIR composite orthomosaic (NIR substituted into one RGB channel) — means.npy is shape (3,), not RGB+NIR 4-band as originally assumed",
+  "output_types": [
+    "geojson",
+    "shapefile",
+    "vector_tiles"
+  ],
+  "note": "Weights uploaded and live (weights.h5 + means.npy + stds.npy artifacts confirmed in DB). Not yet test-run against a real image end-to-end — do that before treating it as production-verified.",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter)",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "03_NIR_Eucalyptus_12meses/4_training_model/model.h5",
+    "means": "03_NIR_Eucalyptus_12meses/3_train_array/normdata_meanarray.npy",
+    "stds": "03_NIR_Eucalyptus_12meses/3_train_array/normdata_stdarray.npy"
+  },
+  "trained_at": "2026-04-03 17:58",
+  "weights_md5": {
+    "weights": "fd548d748f3190ada19eb36d51d79464",
+    "means": "fee914f9b2f2f2f519efac7a5d3d9f2b",
+    "stds": "def6c776a2d8c21308293214bd424711"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
+}

@@ -21,10 +21,21 @@ echo "========================================"
 # Crear queue ml-inference (idempotente)
 echo ""
 echo "→ Creando queue ml-inference..."
+# max-attempts=-1 (unlimited, bounded by max-retry-duration instead) — with
+# only 1 ml-worker instance, a burst of concurrent jobs means real 429s
+# ("no available instance") stacking up fast; the default cap (20 attempts)
+# can exhaust in under an hour under sustained contention, silently
+# abandoning a job stuck "queued" forever with no error anywhere.
 gcloud tasks queues create ml-inference \
   --location=${REGION} \
   --project=${PROJECT} \
-  2>/dev/null || echo "  Queue ya existe, ok"
+  --max-attempts=-1 \
+  --max-retry-duration=86400s \
+  2>/dev/null || gcloud tasks queues update ml-inference \
+  --location=${REGION} \
+  --project=${PROJECT} \
+  --max-attempts=-1 \
+  --max-retry-duration=86400s
 
 # Build imagen
 echo ""
@@ -44,8 +55,8 @@ gcloud run deploy ${SERVICE} \
   --platform managed \
   --no-allow-unauthenticated \
   --port 8080 \
-  --memory 16Gi \
-  --cpu 4 \
+  --memory 32Gi \
+  --cpu 8 \
   --concurrency 1 \
   --timeout 3600 \
   --min-instances 0 \

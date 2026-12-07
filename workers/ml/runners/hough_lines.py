@@ -1,9 +1,11 @@
 import logging
+import math
+import os
 import numpy as np
 import cv2
 from pathlib import Path
 import rasterio
-from shapely.geometry import Point, box
+from shapely.geometry import Point
 import geopandas as gpd
 
 try:
@@ -27,10 +29,11 @@ def run(job_id: str, prob_raster: str, cfg: dict, aoi_shp: str | None,
     threshold       = int(cfg.get("threshold", 200))
     morph_kernel    = int(cfg.get("morph_kernel", 11))
     cellsize        = int(cfg.get("cellsize", 250))
-    hough_min_dist  = int(cfg.get("hough_min_distance", 15))
+    hough_min_dist  = int(cfg.get("hough_min_distance", 9))
     hough_min_angle = int(cfg.get("hough_min_angle", 10))
-    hough_peaks     = int(cfg.get("hough_num_peaks", 15))
-    grid_size_m     = int(cfg.get("grid_size_m", 100))   # side of each output grid cell
+    hough_peaks     = int(cfg.get("hough_num_peaks", 100))
+    dist_min_m      = float(cfg.get("dist_min_m", 1.7))
+    dist_max_m      = float(cfg.get("dist_max_m", 7.0))
 
     # ── Load probabilities raster ─────────────────────────────────────────────
     with rasterio.open(prob_raster) as src:
@@ -54,15 +57,27 @@ def run(job_id: str, prob_raster: str, cfg: dict, aoi_shp: str | None,
 
     img = (skeletonize_3d(img / 255) * 255).astype(np.uint8)
 
-    # ── Save skeleton raster ──────────────────────────────────────────────────
+    # Skeleton feeds the Hough step below AND is now also registered as a
+    # downloadable/visible output (client request) — see its COG upload
+    # further down, alongside the rest of "Register outputs".
     skeleton_path = f"/tmp/{job_id}_skeleton.tif"
     _save_raster(skeleton_path, img, gt, W, H, epsg)
 
     # ── Hough line detection ──────────────────────────────────────────────────
+    # Ported faithfully from 4_Skeleton_to_line_V2019_final_Transecta.ipynb's
+    # findlines()/findpoints() — the earlier port here lost two things that
+    # made real measurements: (1) each cell keeps only ONE line orientation
+    # (whichever the cell's average line angle is closer to — horizontal or
+    # vertical), discarding any line that doesn't match; the previous version
+    # kept every Hough peak regardless of orientation, letting stray
+    # near-perpendicular detections mix into what should be a single-axis
+    # measurement per cell. (2) each line is measured against its NEAREST
+    # neighbor only (not every other line in the cell within a pixel-space
+    # range) — the previous version paired every roughly-parallel pair,
+    # which double/over-counts distances between non-adjacent rows.
     im_size = (H, W)
-    points  = _run_hough_cells(img, im_size, cellsize, hough_min_dist,
-                                hough_min_angle, hough_peaks)
-    log.info("Hough detected %d transect points", len(points))
+    points = _find_points(img, im_size, cellsize, hough_min_dist, hough_min_angle, hough_peaks)
+    log.info("Hough detected %d transect points (pre-scaling)", len(points))
 
     if not points:
         raise ValueError("No lines detected")
@@ -70,16 +85,25 @@ def run(job_id: str, prob_raster: str, cfg: dict, aoi_shp: str | None,
     pixel_size_avg = (xres + yres) / 2
     geo_points = _scale_points(points, ulx, uly, W, H, xres, yres, pixel_size_avg)
 
+    # Distance-range filter — applied AFTER scaling to real-world metres
+    # (matching the reference, which filters at shapefile-write time, not on
+    # the raw pixel-space nearest-neighbor distance). A fixed pixel-space
+    # threshold doesn't mean the same thing across images at different GSD;
+    # a metres threshold does.
+    geo_points = [p for p in geo_points if dist_min_m < p[2] < dist_max_m]
+    if not geo_points:
+        raise ValueError("No lines within the expected row-spacing range")
+
     # ── Build points GeoDataFrame ─────────────────────────────────────────────
     gdf = gpd.GeoDataFrame(
         [{"geometry": Point(p[0], p[1]), "dist": p[2]} for p in geo_points],
         crs=f"EPSG:{epsg}",
     )
 
-    # ── AOI processing: clip points + build grid ──────────────────────────────
-    grid_gdf = None
+    # ── AOI processing: clip points + per-parcel stats ────────────────────────
+    rodal_gdf = None
     if aoi_shp:
-        gdf, grid_gdf = _clip_and_build_grid(gdf, aoi_shp, epsg, grid_size_m)
+        gdf, rodal_gdf = _clip_and_build_stats(gdf, aoi_shp, epsg)
 
     # ── Percentile filter (remove extreme outliers) ───────────────────────────
     if len(gdf) > 10:
@@ -89,61 +113,86 @@ def run(job_id: str, prob_raster: str, cfg: dict, aoi_shp: str | None,
 
     # ── Register outputs ──────────────────────────────────────────────────────
     bbox = geo_utils.get_bbox_4326(prob_raster)
+    # Per-job work dir so the ZIP-internal shapefile component names
+    # (.shp/.dbf/.shx) come from the image name, not the job's UUID —
+    # zip_shapefile() names every file after Path(shp_path).stem, so the
+    # local path's basename IS what a client sees after unzipping.
+    work_dir = f"/tmp/{job_id}"
+    os.makedirs(work_dir, exist_ok=True)
 
-    # Output 1 — Probability raster: uploaded but NOT visualizable (in memory only)
-    cog1     = geo_utils.convert_to_cog(prob_raster, job_id, "prob_cog")
-    cog1_gcs = f"users/{clerk_id}/jobs/{job_id}/probabilities.tif"
-    geo_utils.upload_to_gcs(cog1, cog1_gcs)
-    db.insert_job_output(
-        job_id=job_id, output_type="raster_cog",
-        label="Raster de probabilidades", gcs_path=cog1_gcs,
-        file_size=Path(cog1).stat().st_size,
-        is_visualizable=False, layer_type=None, epsg=epsg, bbox=bbox,
-    )
-
-    # Output 2 — Skeleton raster: visible
-    cog2     = geo_utils.convert_to_cog(skeleton_path, job_id, "skeleton_cog")
-    cog2_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_skeleton.tif"
-    geo_utils.upload_to_gcs(cog2, cog2_gcs)
-    db.insert_job_output(
-        job_id=job_id, output_type="raster_cog",
-        label=f"{image_name} — Esqueleto de líneas", gcs_path=cog2_gcs,
-        file_size=Path(cog2).stat().st_size,
-        is_visualizable=True, layer_type="raster", epsg=epsg, bbox=bbox,
-    )
-
-    # Output 3 — Points shapefile: visible
+    # Output 1 — Points: GeoJSON (map-viewable) + zipped Shapefile
+    # (download) — a shapefile ZIP was previously registered directly as
+    # the visualizable output, but the map only ever knows how to fetch+
+    # render GeoJSON, so points never actually rendered. Same fix as every
+    # other model here: GeoJSON for the map, Shapefile for download.
     # Fields: geometry, dist  (+ CD_USO_SOLO, GE_ABREV when shape is present)
-    shp_path = f"/tmp/{job_id}_transectas.shp"
+    geojson_path = f"{work_dir}/{image_name}_transectas.geojson"
+    gdf.to_file(geojson_path, driver="GeoJSON")
+    geojson_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_transectas.geojson"
+    geo_utils.upload_to_gcs(geojson_path, geojson_gcs)
+    db.insert_job_output(
+        job_id=job_id, output_type="geojson",
+        label=f"{image_name} — Transectas (GeoJSON)", gcs_path=geojson_gcs,
+        file_size=Path(geojson_path).stat().st_size,
+        is_visualizable=True, layer_type="vector", epsg=epsg, bbox=bbox,
+    )
+
+    shp_path = f"{work_dir}/{image_name}_transectas.shp"
     gdf.to_file(shp_path)
-    zip_path = f"/tmp/{job_id}_transectas.zip"
+    zip_path = f"{work_dir}/{image_name}_transectas.zip"
     geo_utils.zip_shapefile(shp_path, zip_path)
     zip_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_transectas.zip"
     geo_utils.upload_to_gcs(zip_path, zip_gcs)
     db.insert_job_output(
         job_id=job_id, output_type="shapefile",
-        label=f"{image_name} — Transectas", gcs_path=zip_gcs,
+        label=f"{image_name} — Transectas (Shapefile)", gcs_path=zip_gcs,
         file_size=Path(zip_path).stat().st_size,
-        is_visualizable=True, layer_type="vector", epsg=epsg, bbox=bbox,
+        is_visualizable=False, layer_type=None, epsg=epsg, bbox=bbox,
     )
 
-    # Output 4 — Grid with stats: visible, only when shape is provided
-    # Fields: geometry, n_puntos, Dist_media, Desv_estan, Dist_max, Dist_min
-    #         (+ RODAL, CD_SGF, CD_USO_SOLO, GE_ABREV when AOI has them)
-    if grid_gdf is not None and len(grid_gdf) > 0:
-        grid_shp = f"/tmp/{job_id}_grid.shp"
-        grid_gdf.to_file(grid_shp)
-        grid_zip = f"/tmp/{job_id}_grid.zip"
-        geo_utils.zip_shapefile(grid_shp, grid_zip)
-        grid_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_grid.zip"
-        geo_utils.upload_to_gcs(grid_zip, grid_gcs)
+    # Output 2 — Per-parcel (rodal) stats: same GeoJSON + Shapefile
+    # pairing, only when shape is provided — one row per ORIGINAL AOI
+    # polygon (not a regular grid cell), matching what the client's
+    # original pipeline (run_model.py) produced.
+    if rodal_gdf is not None and len(rodal_gdf) > 0:
+        rodal_geojson = f"{work_dir}/{image_name}_rodal.geojson"
+        rodal_gdf.to_file(rodal_geojson, driver="GeoJSON")
+        rodal_geojson_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_rodal.geojson"
+        geo_utils.upload_to_gcs(rodal_geojson, rodal_geojson_gcs)
         db.insert_job_output(
-            job_id=job_id, output_type="shapefile",
-            label=f"{image_name} — Grilla de estadísticas ({grid_size_m}m)",
-            gcs_path=grid_gcs,
-            file_size=Path(grid_zip).stat().st_size,
+            job_id=job_id, output_type="geojson",
+            label=f"{image_name} — Estadísticas por rodal (GeoJSON)",
+            gcs_path=rodal_geojson_gcs,
+            file_size=Path(rodal_geojson).stat().st_size,
             is_visualizable=True, layer_type="vector", epsg=epsg, bbox=bbox,
         )
+
+        rodal_shp = f"{work_dir}/{image_name}_rodal.shp"
+        rodal_gdf.to_file(rodal_shp)
+        rodal_zip = f"{work_dir}/{image_name}_rodal.zip"
+        geo_utils.zip_shapefile(rodal_shp, rodal_zip)
+        rodal_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_rodal.zip"
+        geo_utils.upload_to_gcs(rodal_zip, rodal_gcs)
+        db.insert_job_output(
+            job_id=job_id, output_type="shapefile",
+            label=f"{image_name} — Estadísticas por rodal (Shapefile)",
+            gcs_path=rodal_gcs,
+            file_size=Path(rodal_zip).stat().st_size,
+            is_visualizable=False, layer_type=None, epsg=epsg, bbox=bbox,
+        )
+
+    # Output 3 — Lines raster (skeleton): the binarized/skeletonized raster
+    # the Hough step reads from, reprojected to a COG so it's viewable on
+    # the map the same way as any other raster layer.
+    skeleton_cog = geo_utils.convert_to_cog(skeleton_path, job_id, suffix="skeleton_cog")
+    skeleton_gcs = f"users/{clerk_id}/jobs/{job_id}/{image_name}_lineas.tif"
+    geo_utils.upload_to_gcs(skeleton_cog, skeleton_gcs)
+    db.insert_job_output(
+        job_id=job_id, output_type="raster_cog",
+        label=f"{image_name} — Líneas (raster)", gcs_path=skeleton_gcs,
+        file_size=Path(skeleton_cog).stat().st_size,
+        is_visualizable=True, layer_type="raster", epsg=3857, bbox=bbox,
+    )
 
     mean_dist = float(gdf["dist"].mean()) if len(gdf) > 0 else 0
     return [], {
@@ -155,98 +204,145 @@ def run(job_id: str, prob_raster: str, cfg: dict, aoi_shp: str | None,
 
 # ── Hough helpers ─────────────────────────────────────────────────────────────
 
-def _run_hough_cells(img, im_size, cellsize, min_dist, min_angle, num_peaks):
+def _find_points(img, im_size, cellsize, min_dist, min_angle, num_peaks):
+    """Runs the cell-by-cell Hough detection + nearest-neighbor distance
+    measurement over the whole image. Returns a list of
+    (px, py, dist_px) in absolute pixel coordinates."""
     H, W = im_size
-    points = []
     tested_angles = np.linspace(-np.pi / 2, np.pi / 2, 360)
+    points = []
     for i in range(H // cellsize):
         for j in range(W // cellsize):
             clip = img[i*cellsize:(i+1)*cellsize, j*cellsize:(j+1)*cellsize]
             if np.amax(clip) == 0:
                 continue
-            lines = _find_hough_lines(clip, tested_angles, min_dist, min_angle, num_peaks)
+            lines = _find_lines_in_cell(clip, tested_angles, min_dist, min_angle, num_peaks)
             if len(lines) > 1:
-                dists = _calc_distances(lines, i*cellsize, j*cellsize, cellsize)
-                points.extend(dists)
+                points.extend(_points_from_cell_lines(lines, i*cellsize, j*cellsize))
     return points
 
 
-def _find_hough_lines(img_clip, tested_angles, min_dist, min_angle, num_peaks):
-    _, img_bin = cv2.threshold(img_clip, 230, 255, cv2.THRESH_BINARY)
+def _find_lines_in_cell(img_clip, tested_angles, min_dist, min_angle, num_peaks):
+    """
+    Ported from findlines() in 4_Skeleton_to_line_V2019_final_Transecta.ipynb.
+
+    Detects Hough line peaks in a single cell, then keeps ONLY the lines
+    matching the cell's dominant orientation (whichever side of the 45°
+    threshold most of the cell's own peaks fall on) — a cell with mostly
+    horizontal rows should never contribute a "vertical" measurement, which
+    is what the previous port was missing.
+
+    Returns a list of (p0, p1, point, border, avg_angle) tuples, where p0/p1
+    are the line's two endpoints on the cell boundary (cell-local pixel
+    coords), point is the line's representative midpoint, border is 1 when
+    that midpoint sits strictly inside the cell (not degenerate/on-edge),
+    and avg_angle is the cell's own average |angle| (shared by every line
+    returned, kept per-line to match the reference's tuple shape).
+    """
+    _, img_bin = cv2.threshold(img_clip, 127, 255, cv2.THRESH_BINARY)
     h, theta, d = hough_line(img_bin, theta=tested_angles)
-    out = hough_line_peaks(h, theta, d, min_distance=min_dist,
-                           min_angle=min_angle, threshold=None, num_peaks=num_peaks)
-    return list(zip(*out)) if out[0].size > 0 else []
+    accum, angles, dists = hough_line_peaks(
+        h, theta, d, min_distance=min_dist, min_angle=min_angle,
+        threshold=None, num_peaks=num_peaks,
+    )
+    if angles.size == 0:
+        return []
 
+    # origin uses the CLIP's own width, not a fixed cellsize constant — the
+    # last row/col of cells in an image whose size isn't an exact multiple
+    # of cellsize is narrower than the rest, same as the reference.
+    origin = np.array((0, img_clip.shape[1]))
+    lim0, lim1 = origin[0], origin[1]
 
-def _line_midpoint_in_cell(angle: float, rho: float, cellsize: int) -> tuple[float, float]:
-    """
-    Return the midpoint (col, row) of the Hough line segment that lies within
-    the [0, cellsize] × [0, cellsize] pixel cell.
+    angles_deg = np.degrees(angles)
+    avg_abs_angle = float(np.mean(np.abs(angles_deg)))
 
-    Skimage convention: rho = col*cos(angle) + row*sin(angle)
-    """
-    cos_t = np.cos(angle)
-    sin_t = np.sin(angle)
-    eps   = 1e-9
-    pts: list[tuple[float, float]] = []
-
-    # Intersection at col = 0 and col = cellsize
-    if abs(sin_t) > eps:
-        r = rho / sin_t
-        if 0.0 <= r <= cellsize:
-            pts.append((0.0, r))
-        r = (rho - cellsize * cos_t) / sin_t
-        if 0.0 <= r <= cellsize:
-            pts.append((float(cellsize), r))
-
-    # Intersection at row = 0 and row = cellsize
-    if abs(cos_t) > eps:
-        c = rho / cos_t
-        if 0.0 <= c <= cellsize:
-            pts.append((c, 0.0))
-        c = (rho - cellsize * sin_t) / cos_t
-        if 0.0 <= c <= cellsize:
-            pts.append((c, float(cellsize)))
-
-    # Deduplicate points that are too close (corner intersections)
-    unique: list[tuple[float, float]] = []
-    for p in pts:
-        if not any(abs(p[0] - q[0]) < 0.5 and abs(p[1] - q[1]) < 0.5 for q in unique):
-            unique.append(p)
-
-    if len(unique) < 2:
-        # Fallback: foot of perpendicular from origin, clamped to cell
-        foot_col = np.clip(rho * cos_t, 0, cellsize)
-        foot_row = np.clip(rho * sin_t, 0, cellsize)
-        return float(foot_col), float(foot_row)
-
-    # Midpoint of the visible segment
-    return (unique[0][0] + unique[1][0]) / 2.0, (unique[0][1] + unique[1][1]) / 2.0
-
-
-def _calc_distances(lines, row_offset: int, col_offset: int, cellsize: int = 250):
-    """
-    For each pair of parallel lines in the cell, compute the perpendicular
-    inter-line distance (in pixels) and place the measurement point ON line_i
-    (midpoint of the line segment within the cell), not at the cell centre.
-    """
-    points = []
-    for i, (_, angle_i, dist_i) in enumerate(lines):
-        for j, (_, angle_j, dist_j) in enumerate(lines):
-            if i >= j:
+    lines = []
+    for angle, rho, angle_deg in zip(angles, dists, angles_deg):
+        if avg_abs_angle > 45:
+            # Cell is dominantly "steep" — keep only lines also > 45°.
+            if not (angle_deg < -45 or angle_deg > 45):
                 continue
-            # Only pair roughly parallel lines
-            if abs(angle_i - angle_j) < 0.1:
-                # Perpendicular distance in Hough space = |rho_i - rho_j|
-                d = abs(dist_i - dist_j)
-                if 1.8 < d < 50:
-                    # Place point on the actual line, not the cell centre
-                    mid_col, mid_row = _line_midpoint_in_cell(angle_i, dist_i, cellsize)
-                    px = col_offset + mid_col   # absolute pixel column
-                    py = row_offset + mid_row   # absolute pixel row
-                    points.append((px, py, d))
+            y0, y1 = (rho - origin * np.cos(angle)) / np.sin(angle)
+            x = (origin[1] + origin[0]) / 2
+            y = (y1 + y0) / 2
+            border = 1 if (y > lim0 and y < lim1) else 0
+            p0, p1 = (float(origin[0]), float(y0)), (float(origin[1]), float(y1))
+        else:
+            # Cell is dominantly "shallow" — keep only lines also < 45°.
+            if not (-45 < angle_deg < 45):
+                continue
+            rot_angle = angle - (np.pi / 2)
+            x0, x1 = (rho - origin * np.cos(rot_angle)) / np.sin(rot_angle)
+            y = (origin[1] + origin[0]) / 2
+            x = (x1 + x0) / 2
+            border = 1 if (-x > lim0 and -x < lim1) else 0
+            p0, p1 = (float(x0), float(origin[0])), (float(x1), float(origin[1]))
+
+        lines.append((p0, p1, (float(x), float(y)), border, avg_abs_angle))
+
+    return lines
+
+
+def _points_from_cell_lines(lines, row_offset: int, col_offset: int):
+    """
+    Ported from the per-cell body of runlines()/findpoints(): for every line
+    in the cell except the single most extreme outlier (used only as a
+    comparison target, never as the line a measurement is anchored to),
+    measure the perpendicular distance to every other valid line ahead of
+    it, and keep only the NEAREST one — not every pairwise combination,
+    which is what let the previous port report distances between
+    non-adjacent rows as if they were adjacent.
+    """
+    # Outlier line — whichever has the most extreme x or y — is excluded as
+    # a *self* line, same as the reference (a noise-suppression heuristic:
+    # the most extreme line in a cell is disproportionately likely to be a
+    # partial/edge artifact rather than a real interior row).
+    x_out, y_out = 0.0, 0.0
+    for _, _, (x1, y1), _, _ in lines:
+        if abs(x1) > abs(x_out):
+            x_out = x1
+        if y1 > y_out:
+            y_out = y1
+
+    points = []
+    for p00, p01, point, border1, avg1 in lines:
+        x1, y1 = point
+        if x_out == x1 and y_out == y1:
+            continue
+
+        result = []
+        for p10, p11, point2, _border2, _avg2 in lines:
+            if p00 == p10:
+                continue
+            x2_tar, y2_tar = point2
+            cmp_x1  = abs(x1) if avg1 < 45 else x1
+            cmp_x2t = abs(x2_tar) if avg1 < 45 else x2_tar
+            # Matches run_model.py's direction (x2_tar < x1), not notebook
+            # 4's (the two references disagree here — going with run_model.py
+            # per explicit instruction, since that was the one actually
+            # deployed to serve real clients).
+            if (cmp_x2t < cmp_x1 or y2_tar > y1) and border1 > 0:
+                result.append(_point_to_line_distance(point, p10, p11))
+
+        if not result:
+            continue
+        nearest = min(result)
+
+        y = y1 + row_offset
+        x = abs(x1) + col_offset
+        points.append((x, y, nearest))
+
     return points
+
+
+def _point_to_line_distance(pt, p1, p2) -> float:
+    """Perpendicular distance from `pt` to the infinite line through p1, p2."""
+    x_diff = p2[0] - p1[0]
+    y_diff = p2[1] - p1[1]
+    num = abs(y_diff * pt[0] - x_diff * pt[1] + p2[0] * p1[1] - p2[1] * p1[0])
+    den = math.sqrt(y_diff ** 2 + x_diff ** 2)
+    return num / den if den > 1e-9 else 0.0
 
 
 def _scale_points(points, ulx, uly, W, H, xres, yres, pixel_size):
@@ -260,31 +356,27 @@ def _scale_points(points, ulx, uly, W, H, xres, yres, pixel_size):
     return result
 
 
-# ── AOI / grid helpers ────────────────────────────────────────────────────────
+# ── AOI / rodal helpers ─────────────────────────────────────────────────────────
 
-def _clip_and_build_grid(
+def _clip_and_build_stats(
     gdf: gpd.GeoDataFrame,
     aoi_shp: str,
     epsg: int,
-    grid_size_m: int,
 ) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame | None]:
     """
     1. Reproject AOI to match points CRS.
     2. Clip points to AOI; attach CD_USO_SOLO / GE_ABREV when available.
-    3. Build a regular fishnet grid of grid_size_m metres over the AOI extent.
-    4. Compute per-cell statistics from the clipped points.
-    5. Enrich grid cells with RODAL / CD_SGF / CD_USO_SOLO / GE_ABREV
-       via spatial join to the AOI (when those columns exist).
-    6. Clip grid to the AOI union shape.
+    3. Compute per-ORIGINAL-POLYGON statistics — one row per parcel in the
+       client's own AOI shapefile (matching run_model.py's per-rodal stats).
 
     Returns
     -------
     clipped_points : GeoDataFrame
         Points inside AOI.  Fields: geometry, dist [, CD_USO_SOLO, GE_ABREV]
-    grid : GeoDataFrame | None
-        Grid cells with statistics, or None when no points fall in the grid.
-        Fields: geometry, n_puntos, Dist_media, Desv_estan, Dist_max, Dist_min
-                [, RODAL, CD_SGF, CD_USO_SOLO, GE_ABREV]
+    rodal : GeoDataFrame | None
+        One row per original AOI polygon, or None when no points intersect
+        any polygon. Fields: geometry, RODAL, CD_SGF, CD_USO_SOLO, GE_ABREV,
+        n_puntos, Dist_media, Desv_estan, Dist_max, Dist_min
     """
     aoi = gpd.read_file(aoi_shp)
     if aoi.crs is None:
@@ -292,13 +384,22 @@ def _clip_and_build_grid(
     elif aoi.crs.to_epsg() != epsg:
         aoi = aoi.to_crs(epsg=epsg)
 
+    # The classic Shapefile/.dbf format caps attribute names at 10 chars —
+    # "CD_USO_SOLO" (11 chars) routinely comes back truncated to
+    # "CD_USO_SOL" in real client shapefiles. Resolve whichever variant is
+    # actually present and rename it, so the rest of this function (and the
+    # output the client downloads) can keep using the full, correct name.
+    uso_solo_col = "CD_USO_SOLO" if "CD_USO_SOLO" in aoi.columns else (
+        "CD_USO_SOL" if "CD_USO_SOL" in aoi.columns else None)
+    if uso_solo_col and uso_solo_col != "CD_USO_SOLO":
+        aoi = aoi.rename(columns={uso_solo_col: "CD_USO_SOLO"})
+
     has_forest_cols = ("CD_USO_SOLO" in aoi.columns and "RODAL" in aoi.columns)
 
     # ── 1. Clip points + attach AOI attributes ────────────────────────────────
     joined = gpd.sjoin(gdf, aoi, how="inner", predicate="intersects")
     joined = joined[~joined.index.duplicated(keep="first")]
 
-    # Fields to keep on the points file
     point_cols = ["geometry", "dist"]
     if has_forest_cols:
         if "CD_USO_SOLO" in joined.columns:
@@ -308,68 +409,49 @@ def _clip_and_build_grid(
 
     clipped = joined[[c for c in point_cols if c in joined.columns]].copy()
 
-    # ── 2. Fishnet grid over AOI extent ──────────────────────────────────────
-    minx, miny, maxx, maxy = aoi.total_bounds
-    xs = np.arange(minx, maxx, grid_size_m)
-    ys = np.arange(miny, maxy, grid_size_m)
-    grid_cells = [
-        box(x, y, x + grid_size_m, y + grid_size_m)
-        for x in xs for y in ys
-    ]
-    grid_base = gpd.GeoDataFrame(
-        {"cell_id": range(len(grid_cells)), "geometry": grid_cells},
-        crs=f"EPSG:{epsg}",
-    )
+    # ── 2. Per-original-polygon (rodal) statistics ────────────────────────────
+    rodal_stats = None
+    pts_in_aoi = gpd.sjoin(clipped[["geometry", "dist"]], aoi, how="inner", predicate="intersects")
+    pts_in_aoi = pts_in_aoi[~pts_in_aoi.index.duplicated(keep="first")]
+    if len(pts_in_aoi) > 0:
+        d = pts_in_aoi["dist"]
+        if len(d) > 10:
+            lo, hi = d.quantile(0.025), d.quantile(0.975)
+            pts_in_aoi = pts_in_aoi[(d > lo) & (d < hi)]
 
-    # ── 3. Per-cell statistics ────────────────────────────────────────────────
-    pts_in_cells = gpd.sjoin(
-        clipped[["geometry", "dist"]],
-        grid_base,
-        how="inner",
-        predicate="within",
-    )
+        rodal_rows = []
+        for idx, orig in aoi.iterrows():
+            in_poly = pts_in_aoi[pts_in_aoi.geometry.intersects(orig.geometry)]
+            row = {
+                "geometry":   orig.geometry,
+                "RODAL":      orig["RODAL"] if "RODAL" in aoi.columns else str(idx),
+                "CD_SGF":     orig["CD_SGF"] if "CD_SGF" in aoi.columns else "",
+                "CD_USO_SOLO": orig["CD_USO_SOLO"] if "CD_USO_SOLO" in aoi.columns else "",
+                "GE_ABREV":   orig["GE_ABREV"] if "GE_ABREV" in aoi.columns else "",
+                "n_puntos":   int(len(in_poly)),
+            }
+            if len(in_poly) > 0:
+                dists = in_poly["dist"]
+                row.update({
+                    "Dist_media": round(float(dists.mean()), 2),
+                    "Desv_estan": round(float(dists.std(ddof=0)), 2),
+                    "Dist_max":   round(float(dists.max()), 2),
+                    "Dist_min":   round(float(dists.min()), 2),
+                })
+            else:
+                row.update({"Dist_media": None, "Desv_estan": None, "Dist_max": None, "Dist_min": None})
+            rodal_rows.append(row)
 
-    stats_rows = []
-    for cell_id, group in pts_in_cells.groupby("cell_id"):
-        dists = group["dist"]
-        cell_geom = grid_base.loc[grid_base["cell_id"] == cell_id, "geometry"].iloc[0]
-        stats_rows.append({
-            "geometry":   cell_geom,
-            "n_puntos":   int(len(dists)),
-            "Dist_media": round(float(dists.mean()), 2),
-            "Desv_estan": round(float(dists.std(ddof=0)), 2),
-            "Dist_max":   round(float(dists.max()), 2),
-            "Dist_min":   round(float(dists.min()), 2),
-        })
+        if rodal_rows:
+            # Every original AOI polygon gets a row here — including the
+            # ones with n_puntos == 0 (no line detected inside them). Do NOT
+            # filter those out: a parcel dropped instead of shown with empty
+            # stats reads as "this rodal doesn't exist" on the map, not "no
+            # lines here" — the whole point of a per-parcel layer is that
+            # every parcel from the client's AOI shows up.
+            rodal_stats = gpd.GeoDataFrame(rodal_rows, crs=f"EPSG:{epsg}")
 
-    if not stats_rows:
-        return clipped, None
-
-    grid_stats = gpd.GeoDataFrame(stats_rows, crs=f"EPSG:{epsg}")
-
-    # ── 4. Enrich grid with forest attributes (when AOI has them) ────────────
-    if has_forest_cols:
-        aoi_attr_cols = ["geometry", "RODAL", "CD_USO_SOLO"]
-        for col in ("CD_SGF", "GE_ABREV"):          # include when present
-            if col in aoi.columns:
-                aoi_attr_cols.append(col)
-
-        aoi_attrs = aoi[[c for c in aoi_attr_cols if c in aoi.columns]].copy()
-        grid_stats = gpd.sjoin(grid_stats, aoi_attrs, how="left", predicate="intersects")
-        grid_stats = grid_stats[~grid_stats.index.duplicated(keep="first")]
-        grid_stats = grid_stats.drop(columns=["index_right"], errors="ignore")
-
-    # ── 5. Clip grid to AOI shape ─────────────────────────────────────────────
-    try:
-        aoi_union = aoi.geometry.union_all()
-    except AttributeError:                          # geopandas < 0.14
-        aoi_union = aoi.geometry.unary_union
-
-    grid_stats = grid_stats[grid_stats.geometry.intersects(aoi_union)].copy()
-    grid_stats["geometry"] = grid_stats.geometry.intersection(aoi_union)
-    grid_stats = grid_stats[~grid_stats.geometry.is_empty].copy()
-
-    return clipped, grid_stats
+    return clipped, rodal_stats
 
 
 # ── Raster I/O helper ─────────────────────────────────────────────────────────

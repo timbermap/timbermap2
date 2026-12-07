@@ -1,0 +1,2 @@
+referencia_008 job=fe39bd51-3452-41e8-9272-1a5e80c87e1c fecha=2026-11-27T12:50:17.057238+00:00 conteo=2446920 imagen=14ea65b5-08f0-4673-88d0-14e4c840b2b9 aoi_008= aoi_previo=ninguno
+previo {"job_id":"42bbb77c-f6a7-4d90-9d0a-9b30e153e6d3","status":"queued","model_id":"9892fc03-b343-4461-a84e-4f2868a8ba70"}

@@ -9,6 +9,17 @@
   "is_free": false,
   "required_gsd_cm": 50,
   "image_type_note": "RGB+NIR SkySat imagery (Planet Labs)",
-  "output_types": ["shapefile"],
-  "note": "Registered in the DB. No runner yet under workers/ml/runners/ (pipeline_type='stand_delineation' isn't in pipeline.py's RUNNERS dict) — notebooks unet_03_inferencia.ipynb and unet_04b_poligonizar_simple.ipynb are the starting point for building it."
+  "output_types": [
+    "shapefile"
+  ],
+  "note": "Registered in the DB. No runner yet under workers/ml/runners/ (pipeline_type='stand_delineation' isn't in pipeline.py's RUNNERS dict) — notebooks unet_03_inferencia.ipynb and unet_04b_poligonizar_simple.ipynb are the starting point for building it.",
+  "source_server_path": {
+    "weights": null,
+    "_note": "No está en gpu-jupyter-models-ai; el entrenamiento vive en otro servidor (rodalización) y en ~/Documents/11_Rodalizacion_automatica. Nombre original: unet_rodalizacion.pth"
+  },
+  "trained_at": null,
+  "weights_md5": {
+    "weights": "5a2fb14b34172350e1ebf6f80e810c2d"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
 }

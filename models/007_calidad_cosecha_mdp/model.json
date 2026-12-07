@@ -1,0 +1,33 @@
+{
+  "model_id": "318af4bf-bb04-485d-9252-86bd3c282898",
+  "name": "Calidad de Cosecha MdP",
+  "slug": "calidad-cosecha-mdp",
+  "pipeline_type": "blob_detection",
+  "runner": "workers/ml/runners/blob_detection.py",
+  "gcs_weights_prefix": "models/318af4bf-bb04-485d-9252-86bd3c282898/",
+  "is_free": false,
+  "is_public": false,
+  "required_gsd_cm": 10,
+  "min_bands": 3,
+  "image_type_note": "RGB aerial or satellite orthomosaic",
+  "output_types": [
+    "geojson",
+    "shapefile",
+    "vector_tiles"
+  ],
+  "note": "Weights uploaded and live (weights.h5 + means.npy + stds.npy artifacts confirmed in DB) — same architecture as the other conteo models. Confirmed use case: counts surviving/poorly-treated plants after a harvest + herbicide application — LOW count = good (treatment worked), opposite of normal crown counting where more = healthier stand. Expect much lower per-hectare counts than standard Tree Crown Detection. Flagged to Sebastian: the map's 20x20m grid choropleth (more=green/fewer=red) is calibrated for the opposite semantics and for much denser counts — may need its own color scale for this model. Not yet test-run against a real image.",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter)",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "02_calidad_cosecha/4_training_model/model.h5",
+    "means": "02_calidad_cosecha/3_train_array/meanarray.npy",
+    "stds": "02_calidad_cosecha/3_train_array/stdarray.npy"
+  },
+  "trained_at": "2026-04-08 22:39",
+  "weights_md5": {
+    "weights": "821e88a7a036dbd3075d513ea47c4c92",
+    "means": "eee6f8f4b7231573c261b1553ba2f2e0",
+    "stds": "ef96648412e811fc549a1226e141735e"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
+}

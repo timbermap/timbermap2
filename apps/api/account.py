@@ -11,8 +11,10 @@ import datetime
 from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel
 import resend
+import requests as http_requests
 
 import database
+from superadmin import cleanup_worker_headers, CLEANUP_WORKER_URL
 
 router = APIRouter(prefix="/account", tags=["account"])
 
@@ -25,6 +27,25 @@ def current_user(x_clerk_id: str = Header(..., alias="x-clerk-id")) -> str:
     if not database.get_user_id(x_clerk_id):
         raise HTTPException(404, "User not found")
     return x_clerk_id
+
+
+@router.get("/email-available")
+def email_available(email: str):
+    """Each email can only ever be tied to one account — used before adding
+    an email as a share-account alias, to reject one that's currently
+    pending/committed to a team elsewhere."""
+    email_norm = email.strip().lower()
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("SELECT id FROM team_invites WHERE lower(email) = %s AND status = 'pending'", (email_norm,))
+    if cur.fetchone():
+        cur.close(); conn.close()
+        return {"available": False, "reason": "This email has a pending team invite"}
+    cur.execute("SELECT org_role FROM users WHERE lower(email) = %s", (email_norm,))
+    row = cur.fetchone()
+    cur.close(); conn.close()
+    if row and row["org_role"] is not None:
+        return {"available": False, "reason": "This email is already part of a team"}
+    return {"available": True}
 
 
 class EnsureAccountRequest(BaseModel):
@@ -223,6 +244,43 @@ def remove_teammate(teammate_clerk_id: str, clerk_id: str = Depends(current_user
     if not ok:
         raise HTTPException(403, error)
     return {"removed": True, "teammate": teammate_clerk_id}
+
+
+@router.delete("/teammates/{teammate_clerk_id}/data")
+def delete_teammate_data(teammate_clerk_id: str, clerk_id: str = Depends(current_user)):
+    """Admin-only. Unlike remove_teammate alone (which just returns them to
+    their own personal account, data intact), this wipes the teammate's
+    images, vectors, jobs and GCS/PostGIS data first, then resets them to a
+    fresh personal account on the basic plan. Their Clerk login and users
+    row are kept — this doesn't delete their account, only their content."""
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("SELECT account_id, org_role FROM users WHERE clerk_id = %s", (clerk_id,))
+    admin = cur.fetchone()
+    if not admin or admin["org_role"] != "admin":
+        cur.close(); conn.close()
+        raise HTTPException(403, "Only a team admin can do this")
+    cur.execute("SELECT account_id, org_role FROM users WHERE clerk_id = %s", (teammate_clerk_id,))
+    target = cur.fetchone()
+    cur.close(); conn.close()
+    if not target or target["account_id"] != admin["account_id"]:
+        raise HTTPException(404, "That user isn't on your team")
+    if target["org_role"] == "admin":
+        raise HTTPException(400, "Can't delete another admin this way")
+
+    try:
+        r = http_requests.delete(
+            f"{CLEANUP_WORKER_URL}/user/{teammate_clerk_id}/content",
+            headers=cleanup_worker_headers(), timeout=120,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        raise HTTPException(500, f"Cleanup worker failed: {e}")
+
+    ok, error = database.remove_teammate(clerk_id, teammate_clerk_id)
+    if not ok:
+        raise HTTPException(500, error or "Content deleted, but failed to reset their account")
+
+    return {"deleted_content": True, "clerk_id": teammate_clerk_id}
 
 
 @router.post("/team/leave")

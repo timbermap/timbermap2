@@ -29,6 +29,20 @@ export default function TeamInvitePage() {
     if (!user) return
     setError('')
     try {
+      // A brand-new account (just signed up to accept this invite) may not
+      // have its DB row yet — the Clerk webhook that provisions it hasn't
+      // necessarily landed by the time we bounce back here. /account/ensure
+      // is idempotent and self-heals that row instantly instead of racing
+      // the webhook (same fix already used on dashboard load).
+      await fetch(`${API}/account/ensure`, {
+        method: 'POST',
+        headers: { 'x-clerk-id': user.id, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: user.primaryEmailAddress?.emailAddress || '',
+          username: user.username || user.firstName || '',
+        }),
+      }).catch(() => {})
+
       const r = await fetch(`${API}/account/team/invite/${token}/accept`, {
         method: 'POST',
         headers: { 'x-clerk-id': user.id, 'Content-Type': 'application/json' },
@@ -58,7 +72,7 @@ export default function TeamInvitePage() {
 
       {invite === null && (
         <div className="flex items-center gap-2 text-gray-400 text-sm">
-          <span className="w-4 h-4 border-2 border-[#3D7A72] border-t-transparent rounded-full animate-spin" />
+          <span className="w-4 h-4 border-2 border-[#4B6355] border-t-transparent rounded-full animate-spin" />
           Loading invite...
         </div>
       )}
@@ -66,7 +80,7 @@ export default function TeamInvitePage() {
       {invite === 'notfound' && (
         <div className="bg-white border border-gray-100 rounded-2xl p-8 max-w-sm">
           <p className="text-gray-500 text-sm">This invite doesn&apos;t exist or has been cancelled.</p>
-          <Link href="/" className="text-[#3D7A72] font-medium hover:underline text-sm mt-3 inline-block">← Back home</Link>
+          <Link href="/" className="text-[#4B6355] font-medium hover:underline text-sm mt-3 inline-block">← Back home</Link>
         </div>
       )}
 
@@ -78,13 +92,13 @@ export default function TeamInvitePage() {
             <p className="text-gray-500 text-sm">This invite is no longer valid — ask your team admin to send a new one.</p>
           ) : (
             <>
-              <p className="text-xs font-semibold text-[#6AA8A0] uppercase tracking-wide mb-1">Team invite</p>
-              <h1 className="text-xl font-semibold text-[#1A2624] mb-2">Join {invite.team_name}</h1>
+              <p className="text-xs font-semibold text-[#8FAE96] uppercase tracking-wide mb-1">Team invite</p>
+              <h1 className="text-xl font-semibold text-[#223027] mb-2">Join {invite.team_name}</h1>
               <p className="text-sm text-gray-500 mb-6">Invited as {invite.email}</p>
 
               {!isLoaded ? (
                 <div className="flex items-center gap-2 text-gray-400 text-sm justify-center py-2">
-                  <span className="w-4 h-4 border-2 border-[#3D7A72] border-t-transparent rounded-full animate-spin" />
+                  <span className="w-4 h-4 border-2 border-[#4B6355] border-t-transparent rounded-full animate-spin" />
                 </div>
               ) : isSignedIn ? (
                 <>
@@ -92,13 +106,13 @@ export default function TeamInvitePage() {
                     <>
                       <p className="text-xs text-red-500 mb-3">{error}</p>
                       <button onClick={() => { attempted.current = false; handleAccept() }}
-                        className="w-full bg-[#3D7A72] hover:bg-[#2A5750] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors cursor-pointer">
+                        className="w-full bg-[#4B6355] hover:bg-[#405448] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors cursor-pointer">
                         Try again →
                       </button>
                     </>
                   ) : (
                     <div className="flex items-center gap-2 text-gray-400 text-sm justify-center py-2">
-                      <span className="w-4 h-4 border-2 border-[#3D7A72] border-t-transparent rounded-full animate-spin" />
+                      <span className="w-4 h-4 border-2 border-[#4B6355] border-t-transparent rounded-full animate-spin" />
                       Joining {invite.team_name}...
                     </div>
                   )}
@@ -110,8 +124,10 @@ export default function TeamInvitePage() {
                   )}
                 </>
               ) : (
-                <SignInButton mode="modal" forceRedirectUrl={`/team-invite/${token}`}>
-                  <button className="w-full bg-[#3D7A72] hover:bg-[#2A5750] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors cursor-pointer">
+                <SignInButton mode="modal"
+                  forceRedirectUrl={`/team-invite/${token}`}
+                  signUpForceRedirectUrl={`/team-invite/${token}`}>
+                  <button className="w-full bg-[#4B6355] hover:bg-[#405448] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors cursor-pointer">
                     Sign in to accept →
                   </button>
                 </SignInButton>

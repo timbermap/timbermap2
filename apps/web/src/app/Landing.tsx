@@ -19,6 +19,7 @@ interface PublicModel {
 
 const OUTPUT_LABELS: Record<string, string> = {
   raster_cog: 'Raster COG', geojson: 'GeoJSON', shapefile: 'Shapefile', csv: 'CSV',
+  vector_tiles: 'Vector tiles',
 }
 
 function ModelCard({ model, n }: { model: PublicModel; n: string }) {
@@ -75,6 +76,15 @@ export default function Landing() {
     fetch(`${API}/public/models`).then(r => r.ok ? r.json() : []).then(setModels).catch(() => {})
   }, [])
 
+  // Landing is a teaser, not the full catalog — 3 free + 3 pro keeps the
+  // section scannable regardless of how many models actually exist; the
+  // rest live behind "View full catalog".
+  const featuredModels = [
+    ...models.filter(m => m.is_free).slice(0, 3),
+    ...models.filter(m => !m.is_free).slice(0, 3),
+  ]
+  const remainingCount = Math.max(0, models.length - featuredModels.length)
+
   return (
     <div className="tm">
 
@@ -83,11 +93,14 @@ export default function Landing() {
         <div className="tm-nav-inner">
           <Link href="/" className="tm-logo">
             <svg width="150" height="36" viewBox="0 0 300 72" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="20" cy="20" r="20" fill="#6AA8A0"/>
-            <circle cx="44" cy="20" r="16" fill="#3D7A72"/>
-            <circle cx="30" cy="40" r="13" fill="#A0CECC"/>
-            <text x="68" y="28" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="26" fontWeight="700" letterSpacing="2" fill="#1A2624">TIMBERMAP</text>
-            <text x="68" y="46" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="12" fontWeight="400" fill="#6AA8A0">Powered by Forestech Uy</text>
+            <g transform="translate(2,1) scale(1.35)">
+              <path d="M20 4C12 4 6 10 6 18c0 11 14 18 14 18s14-7 14-18c0-8-6-14-14-14Z" fill="#4B6355"/>
+              <circle cx="20" cy="13.5" r="4.3" fill="#8FAE96"/>
+              <circle cx="14.5" cy="21.5" r="3.6" fill="#8FAE96"/>
+              <circle cx="25.5" cy="21.5" r="3.6" fill="#8FAE96"/>
+            </g>
+            <text x="68" y="28" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="26" fontWeight="700" letterSpacing="2" fill="#223027">TIMBERMAP</text>
+            <text x="68" y="46" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="12" fontWeight="400" fill="#8FAE96">Powered by Forestech Uy</text>
           </svg>
           </Link>
           <div className="tm-nav-links">
@@ -145,8 +158,8 @@ export default function Landing() {
           <div className="tm-features-grid">
             {[
               {
-                color: '#EEF7F6', icon: (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3D7A72" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
+                color: '#F4F6F1', icon: (
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4B6355" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
                     <path d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2z"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
                   </svg>
                 ),
@@ -155,7 +168,7 @@ export default function Landing() {
               },
               {
                 color: '#E8F4F3', icon: (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3D7A72" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4B6355" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
                     <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
                   </svg>
                 ),
@@ -164,7 +177,7 @@ export default function Landing() {
               },
               {
                 color: '#E4F0EF', icon: (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3D7A72" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4B6355" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
                     <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>
                   </svg>
                 ),
@@ -172,8 +185,8 @@ export default function Landing() {
                 body: 'Clip analysis to a stand or plot shapefile, paste GeoJSON, or draw a polygon on the map.',
               },
               {
-                color: '#EEF7F6', icon: (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3D7A72" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
+                color: '#F4F6F1', icon: (
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4B6355" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
                     <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>
                   </svg>
                 ),
@@ -182,7 +195,7 @@ export default function Landing() {
               },
               {
                 color: '#E8F4F3', icon: (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3D7A72" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4B6355" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
                     <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
                   </svg>
                 ),
@@ -191,7 +204,7 @@ export default function Landing() {
               },
               {
                 color: '#E4F0EF', icon: (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#3D7A72" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#4B6355" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" width="24" height="24">
                     <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
                   </svg>
                 ),
@@ -225,10 +238,16 @@ export default function Landing() {
           </p>
 
           <div className="tm-models-grid">
-            {models.map((m, i) => <ModelCard key={m.id} model={m} n={String(i + 1).padStart(2, '0')} />)}
+            {featuredModels.map((m, i) => <ModelCard key={m.id} model={m} n={String(i + 1).padStart(2, '0')} />)}
           </div>
 
           <div className="tm-models-cta">
+            {remainingCount > 0 && (
+              <p>
+                +{remainingCount} more model{remainingCount === 1 ? '' : 's'} in the{' '}
+                <Link href="/models" className="tm-models-link">full catalog →</Link>
+              </p>
+            )}
             <p>Need a custom model for your operation?</p>
             <a href="#contact" className="tm-btn-primary">Get in touch →</a>
           </div>
@@ -273,22 +292,50 @@ export default function Landing() {
 
       {/* ── Footer ──────────────────────────────────────────────────────── */}
       <footer className="tm-footer">
-        <div className="tm-footer-inner">
-          <div className="tm-logo">
-            <svg width="130" height="30" viewBox="0 0 300 72" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="20" cy="20" r="20" fill="#6AA8A0"/>
-            <circle cx="44" cy="20" r="16" fill="#3D7A72"/>
-            <circle cx="30" cy="40" r="13" fill="#A0CECC"/>
-            <text x="68" y="28" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="26" fontWeight="700" letterSpacing="2" fill="#FFFFFF">TIMBERMAP</text>
-            <text x="68" y="46" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="12" fontWeight="400" fill="rgba(255,255,255,0.35)">Powered by Forestech Uy</text>
-          </svg>
+        <div className="tm-footer-top">
+          <div className="tm-footer-brand">
+            <svg width="150" height="36" viewBox="0 0 300 72" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <g transform="translate(2,1) scale(1.35)">
+                <path d="M20 4C12 4 6 10 6 18c0 11 14 18 14 18s14-7 14-18c0-8-6-14-14-14Z" fill="#8FAE96"/>
+                <circle cx="20" cy="13.5" r="4.3" fill="#223027"/>
+                <circle cx="14.5" cy="21.5" r="3.6" fill="#223027"/>
+                <circle cx="25.5" cy="21.5" r="3.6" fill="#223027"/>
+              </g>
+              <text x="68" y="28" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="26" fontWeight="700" letterSpacing="2" fill="#FFFFFF">TIMBERMAP</text>
+              <text x="68" y="46" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="12" fontWeight="400" fill="rgba(255,255,255,0.35)">Powered by Forestech Uy</text>
+            </svg>
+            <p className="tm-footer-tagline">AI-powered geospatial analysis for precision forestry.</p>
           </div>
-          <p>© 2026 Forestech Uy</p>
-          <div className="tm-footer-links">
-            <SignInButton mode="modal" forceRedirectUrl="/dashboard">
-              <button style={{background:'none',border:'none',cursor:'pointer',color:'inherit'}}>Sign in</button>
-            </SignInButton>
+
+          <div className="tm-footer-col">
+            <p className="tm-footer-heading">Product</p>
+            <a href="#features">Features</a>
+            <Link href="/models">Models</Link>
+            <Link href="/pricing">Pricing</Link>
+          </div>
+
+          <div className="tm-footer-col">
+            <p className="tm-footer-heading">Company</p>
             <a href="#contact">Contact</a>
+            <SignInButton mode="modal" forceRedirectUrl="/dashboard">
+              <button className="tm-footer-linkbtn">Sign in</button>
+            </SignInButton>
+          </div>
+
+          <div className="tm-footer-col">
+            <p className="tm-footer-heading">Legal</p>
+            <Link href="/license">License Terms</Link>
+            <Link href="/eula">EULA</Link>
+            <Link href="/privacy">Privacy Policy</Link>
+          </div>
+        </div>
+
+        <div className="tm-footer-inner">
+          <p>© 2026 Forestech Uruguay SRL</p>
+          <div className="tm-footer-links">
+            <Link href="/license">License Terms</Link>
+            <Link href="/eula">EULA</Link>
+            <Link href="/privacy">Privacy</Link>
           </div>
         </div>
       </footer>
@@ -296,7 +343,7 @@ export default function Landing() {
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap');
 
-        .tm { font-family:'Plus Jakarta Sans',system-ui,sans-serif; background:#F4F7F7; color:#1A2624; overflow-x:hidden; }
+        .tm { font-family:'Plus Jakarta Sans',system-ui,sans-serif; background:#F4F6F1; color:#223027; overflow-x:hidden; }
 
         /* MODAL */
         .tm-modal-bg { position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.6);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:1rem; }
@@ -310,9 +357,9 @@ export default function Landing() {
         .tm-logo { display:flex;align-items:center;text-decoration:none; }
         .tm-nav-links { display:flex;align-items:center;gap:2rem; }
         .tm-nav-links a { color:#4A6B68;text-decoration:none;font-size:0.85rem;font-weight:500;transition:color .2s; }
-        .tm-nav-links a:hover { color:#1A2624; }
-        .tm-nav-btn { background:#3D7A72;color:#fff;padding:.42rem 1.1rem;border-radius:7px;font-size:0.85rem;font-weight:600;border:none;cursor:pointer;font-family:inherit;letter-spacing:.01em;transition:background .2s; }
-        .tm-nav-btn:hover { background:#2A5750; }
+        .tm-nav-links a:hover { color:#223027; }
+        .tm-nav-btn { background:#4B6355;color:#fff;padding:.42rem 1.1rem;border-radius:7px;font-size:0.85rem;font-weight:600;border:none;cursor:pointer;font-family:inherit;letter-spacing:.01em;transition:background .2s; }
+        .tm-nav-btn:hover { background:#405448; }
         .tm-nav-btn-mobile { display:none; }
 
         /* HERO */
@@ -326,25 +373,25 @@ export default function Landing() {
         @keyframes slide-fade { 0%{opacity:0} 5%{opacity:1} 28%{opacity:1} 33%{opacity:0} 100%{opacity:0} }
         .tm-hero-overlay { position:absolute;inset:0;background:linear-gradient(135deg,rgba(20,35,32,.75) 0%,rgba(20,35,32,.50) 60%,rgba(40,90,84,.15) 100%); }
         .tm-hero-content { position:relative;z-index:1;max-width:640px;isolation:auto; }
-        .tm-eyebrow { font-size:.72rem;font-weight:500;text-transform:uppercase;letter-spacing:.12em;color:#6AA8A0;margin-bottom:1.25rem; }
+        .tm-eyebrow { font-size:.72rem;font-weight:500;text-transform:uppercase;letter-spacing:.12em;color:#8FAE96;margin-bottom:1.25rem; }
         .tm-hero-title { font-size:clamp(2.75rem,6vw,5rem);font-weight:300;line-height:1.0;letter-spacing:-.02em;color:#F0F7F6;margin-bottom:1.5rem; }
-        .tm-hero-title em { font-style:normal;color:#6AA8A0;font-weight:700; }
+        .tm-hero-title em { font-style:normal;color:#8FAE96;font-weight:700; }
         .tm-hero-sub { font-size:1rem;color:rgba(240,247,246,.6);line-height:1.75;max-width:460px;margin-bottom:2.5rem;font-weight:300; }
         .tm-hero-ctas { display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:3rem; }
-        .tm-btn-primary { display:inline-flex;align-items:center;gap:6px;background:#3D7A72;color:#fff;padding:.75rem 1.75rem;border-radius:8px;font-size:.88rem;font-weight:600;text-decoration:none;letter-spacing:.01em;transition:background .2s,transform .15s;border:none;cursor:pointer;font-family:inherit; }
-        .tm-btn-primary:hover { background:#2A5750;transform:translateY(-1px); }
+        .tm-btn-primary { display:inline-flex;align-items:center;gap:6px;background:#4B6355;color:#fff;padding:.75rem 1.75rem;border-radius:8px;font-size:.88rem;font-weight:600;text-decoration:none;letter-spacing:.01em;transition:background .2s,transform .15s;border:none;cursor:pointer;font-family:inherit; }
+        .tm-btn-primary:hover { background:#405448;transform:translateY(-1px); }
         .tm-btn-outline { display:inline-flex;align-items:center;border:1.5px solid rgba(240,247,246,.3);color:rgba(240,247,246,.8);padding:.75rem 1.5rem;border-radius:8px;font-size:.88rem;font-weight:500;text-decoration:none;transition:all .2s; }
         .tm-btn-outline:hover { border-color:rgba(240,247,246,.7);color:#F0F7F6; }
         .tm-hero-stats { display:flex;gap:2.5rem; }
         .tm-hero-stats div { display:flex;flex-direction:column; }
-        .tm-hero-stats strong { font-size:1.75rem;font-weight:700;color:#A0CECC;line-height:1; }
+        .tm-hero-stats strong { font-size:1.75rem;font-weight:700;color:#D8E3D2;line-height:1; }
         .tm-hero-stats span { font-size:.65rem;text-transform:uppercase;letter-spacing:.1em;color:rgba(240,247,246,.35);margin-top:3px; }
 
         /* SECTION COMMONS */
         .tm-wrap { max-width:1200px;margin:0 auto;padding:0 1.5rem; }
-        .tm-label { font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:#3D7A72;margin-bottom:.6rem; }
-        .tm-label-light { color:#A0CECC; }
-        .tm-h2 { font-size:clamp(1.8rem,4vw,2.6rem);font-weight:700;line-height:1.1;letter-spacing:-.02em;color:#1A2624;margin-bottom:1rem; }
+        .tm-label { font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:#4B6355;margin-bottom:.6rem; }
+        .tm-label-light { color:#D8E3D2; }
+        .tm-h2 { font-size:clamp(1.8rem,4vw,2.6rem);font-weight:700;line-height:1.1;letter-spacing:-.02em;color:#223027;margin-bottom:1rem; }
         .tm-h2-light { color:#F0F7F6; }
 
         /* FEATURES */
@@ -352,16 +399,16 @@ export default function Landing() {
         .tm-features .tm-h2 { margin-bottom:3rem; }
         .tm-features-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1.5rem; }
         .tm-feature-card { display:flex;align-items:flex-start;gap:1rem;padding:1.5rem;border-radius:14px;border:1px solid #E4EDEC;background:#FAFCFC;transition:border-color .2s,box-shadow .2s; }
-        .tm-feature-card:hover { border-color:#A0CECC;box-shadow:0 4px 20px rgba(61,122,114,.08); }
+        .tm-feature-card:hover { border-color:#D8E3D2;box-shadow:0 4px 20px rgba(61,122,114,.08); }
         .tm-feature-icon-wrap { flex-shrink:0;width:44px;height:44px;border-radius:10px;display:flex;align-items:center;justify-content:center; }
-        .tm-feature-card h3 { font-size:.88rem;font-weight:600;color:#1A2624;margin-bottom:.35rem; }
+        .tm-feature-card h3 { font-size:.88rem;font-weight:600;color:#223027;margin-bottom:.35rem; }
         .tm-feature-card p { font-size:.82rem;color:#4A6B68;line-height:1.65;font-weight:400; }
 
         /* MODELS */
-        .tm-models { background:#1A2624;padding:6rem 1.5rem; }
+        .tm-models { background:#223027;padding:6rem 1.5rem; }
         .tm-models-sub { font-size:.9rem;color:rgba(240,247,246,.45);max-width:520px;margin-bottom:3rem;font-weight:400;line-height:1.65; }
-        .tm-models-link { color:#6AA8A0;font-weight:600;white-space:nowrap; }
-        .tm-models-link:hover { color:#A0CECC; }
+        .tm-models-link { color:#8FAE96;font-weight:600;white-space:nowrap; }
+        .tm-models-link:hover { color:#D8E3D2; }
         .tm-models-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:1.25rem;margin-bottom:3rem; }
         .tm-model-card { display:block;text-decoration:none;color:inherit;background:rgba(255,255,255,.04);border:1px solid rgba(160,206,204,.12);border-radius:14px;overflow:hidden;transition:border-color .2s;cursor:pointer; }
         .tm-model-card:hover { border-color:rgba(160,206,204,.3); }
@@ -369,39 +416,47 @@ export default function Landing() {
         .tm-model-img { position:absolute;inset:0;width:100%;height:100%;object-fit:cover;filter:saturate(0.85) brightness(0.8); }
         .tm-model-num { position:absolute;top:12px;right:14px;font-size:.65rem;font-weight:700;letter-spacing:.08em;color:rgba(255,255,255,.6);background:rgba(0,0,0,.35);padding:.2rem .5rem;border-radius:4px;z-index:2; }
         .tm-model-badge { position:absolute;top:12px;left:14px;font-size:.62rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:rgba(240,247,246,.8);background:rgba(0,0,0,.35);padding:.2rem .55rem;border-radius:999px;z-index:2; }
-        .tm-model-badge-free { color:#1A2624;background:#6AA8A0; }
+        .tm-model-badge-free { color:#223027;background:#8FAE96; }
         .tm-model-dots { position:absolute;bottom:10px;left:0;right:0;display:flex;justify-content:center;gap:5px;z-index:2; }
         .tm-model-dot { width:6px;height:6px;border-radius:50%;background:rgba(255,255,255,.35);border:none;cursor:pointer;padding:0;transition:background .2s; }
         .tm-model-dot.active { background:rgba(255,255,255,.9); }
         .tm-model-body { padding:1.5rem; }
         .tm-model-body h3 { font-size:.95rem;font-weight:600;color:#F0F7F6;margin-bottom:.5rem; }
         .tm-model-body p { font-size:.82rem;color:rgba(240,247,246,.45);line-height:1.65;margin-bottom:1.1rem;font-weight:400; }
-        .tm-model-spec { font-size:.72rem;color:#6AA8A0;font-weight:600;margin-top:-.5rem;margin-bottom:1.1rem; }
+        .tm-model-spec { font-size:.72rem;color:#8FAE96;font-weight:600;margin-top:-.5rem;margin-bottom:1.1rem; }
         .tm-model-tags { display:flex;gap:.5rem;flex-wrap:wrap; }
-        .tm-model-tags span { font-size:.62rem;padding:.2rem .55rem;border-radius:999px;background:rgba(106,168,160,.12);border:1px solid rgba(106,168,160,.2);color:#6AA8A0;font-weight:500; }
+        .tm-model-tags span { font-size:.62rem;padding:.2rem .55rem;border-radius:999px;background:rgba(106,168,160,.12);border:1px solid rgba(106,168,160,.2);color:#8FAE96;font-weight:500; }
         .tm-models-cta { text-align:center;padding:2.5rem;border:1px dashed rgba(160,206,204,.25);border-radius:14px;background:rgba(255,255,255,.02); }
         .tm-models-cta p { color:rgba(240,247,246,.5);font-size:.9rem;margin-bottom:1.25rem;font-weight:400; }
 
         /* STEPS */
-        .tm-steps { background:#F4F7F7;padding:6rem 1.5rem; }
+        .tm-steps { background:#F4F6F1;padding:6rem 1.5rem; }
         .tm-steps .tm-h2 { margin-bottom:3rem; }
         .tm-steps-grid { display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:2.5rem; }
-        .tm-step-n { font-size:2.5rem;font-weight:300;color:#A0CECC;line-height:1;margin-bottom:.75rem; }
-        .tm-step h3 { font-size:.9rem;font-weight:600;color:#1A2624;margin-bottom:.4rem; }
+        .tm-step-n { font-size:2.5rem;font-weight:300;color:#D8E3D2;line-height:1;margin-bottom:.75rem; }
+        .tm-step h3 { font-size:.9rem;font-weight:600;color:#223027;margin-bottom:.4rem; }
         .tm-step p { font-size:.82rem;color:#4A6B68;line-height:1.65;font-weight:400; }
 
         /* CONTACT */
-        .tm-contact { background:#1A2624;padding:6rem 1.5rem; }
+        .tm-contact { background:#223027;padding:6rem 1.5rem; }
         .tm-contact-inner { display:grid;grid-template-columns:1fr 1fr;gap:5rem;align-items:start; }
         .tm-contact-sub { font-size:.88rem;color:rgba(240,247,246,.4);line-height:1.7;max-width:380px;margin-top:.75rem;font-weight:400; }
 
         /* FOOTER */
-        .tm-footer { background:#111C1A;border-top:1px solid rgba(255,255,255,.05);padding:1.75rem 1.5rem; }
-        .tm-footer-inner { max-width:1200px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem; }
-        .tm-footer p { font-size:.75rem;color:rgba(255,255,255,.2);font-weight:400; }
+        .tm-footer { background:#111C1A;border-top:1px solid rgba(255,255,255,.05); }
+        .tm-footer-top { max-width:1200px;margin:0 auto;padding:4rem 1.5rem 3rem;display:grid;grid-template-columns:1.6fr 1fr 1fr 1fr;gap:2.5rem; }
+        .tm-footer-brand { display:flex;flex-direction:column;gap:1rem; }
+        .tm-footer-tagline { font-size:.82rem;color:rgba(255,255,255,.3);line-height:1.6;font-weight:400;max-width:260px; }
+        .tm-footer-col { display:flex;flex-direction:column;gap:.85rem; }
+        .tm-footer-heading { font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:rgba(255,255,255,.35);margin-bottom:.15rem; }
+        .tm-footer-col a,.tm-footer-linkbtn { font-size:.85rem;color:rgba(255,255,255,.55);text-decoration:none;font-weight:400;transition:color .2s;width:fit-content; }
+        .tm-footer-col a:hover,.tm-footer-linkbtn:hover { color:#D8E3D2; }
+        .tm-footer-linkbtn { background:none;border:none;cursor:pointer;padding:0;font-family:inherit;text-align:left; }
+        .tm-footer-inner { max-width:1200px;margin:0 auto;padding:1.5rem 1.5rem;border-top:1px solid rgba(255,255,255,.05);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem; }
+        .tm-footer-inner p { font-size:.75rem;color:rgba(255,255,255,.2);font-weight:400; }
         .tm-footer-links { display:flex;gap:1.5rem; }
-        .tm-footer-links a,.tm-footer-links button { font-size:.75rem;color:rgba(255,255,255,.3);text-decoration:none;font-weight:500;transition:color .2s; }
-        .tm-footer-links a:hover,.tm-footer-links button:hover { color:rgba(255,255,255,.7); }
+        .tm-footer-links a { font-size:.75rem;color:rgba(255,255,255,.3);text-decoration:none;font-weight:500;transition:color .2s; }
+        .tm-footer-links a:hover { color:rgba(255,255,255,.7); }
 
         /* RESPONSIVE */
         @media(max-width:900px) {

@@ -15,3 +15,9 @@ claude-clerk-secret.txt
 # Model weights live in GCS (see models/README.md), not in git
 models/*/02_weights/*
 !models/*/02_weights/.gitkeep
+
+# Local-only: Claude settings/ids, archives and backups
+.claude/
+_archivo/
+_backup_*/
+workers/ml/_archivo/

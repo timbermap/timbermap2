@@ -24,9 +24,15 @@ def download_from_gcs(gcs_path: str, local_path: str):
     log.info("Downloaded gs://%s/%s → %s", GCS_BUCKET, gcs_path, local_path)
 
 
-def upload_to_gcs(local_path: str, gcs_path: str) -> int:
+def upload_to_gcs(local_path: str, gcs_path: str, cache_seconds: int = None) -> int:
+    """cache_seconds sets Cache-Control on the object — worth it for
+    map-viewed COGs, which the browser reads via HTTP range requests:
+    without it GCS serves signed-URL objects as 'private, max-age=0', so
+    every pan back to an already-viewed area re-fetches from scratch."""
     client = storage.Client()
     blob = client.bucket(GCS_BUCKET).blob(gcs_path)
+    if cache_seconds:
+        blob.cache_control = f"public, max-age={cache_seconds}"
     blob.upload_from_filename(local_path)
     size = Path(local_path).stat().st_size
     log.info("Uploaded %s → gs://%s/%s (%d bytes)", local_path, GCS_BUCKET, gcs_path, size)
@@ -100,10 +106,90 @@ def clip_raster_to_vector(input_tiff: str, vector_path: str, job_id: str) -> str
     return out_path
 
 
+def build_aoi_pixel_geom(vector_path: str, raster_path: str, job_id: str):
+    """
+    Returns the AOI (every feature in vector_path, unioned) as a shapely
+    geometry in PIXEL coordinates of raster_path — used by tile_processor
+    to skip inference tiles that have zero overlap with the AOI, instead of
+    paying full model cost for every pixel inside the AOI's bounding box
+    (clip_raster_to_vector above only crops to that bbox, which can hold a
+    lot of dead space for an irregular or elongated shape). Deliberately
+    uses `intersects`, not `contains`, wherever this geometry is tested
+    against a tile's box — a tile straddling the AOI boundary still counts
+    as overlapping, so it's still processed in full and nothing right at
+    the edge gets lost; only tiles entirely outside the AOI are skipped.
+    Returns None (caller should just skip the optimization) if the vector
+    has no features.
+    """
+    from shapely.geometry import shape
+    from shapely.ops import unary_union
+    from shapely import affinity
+
+    raster_epsg = get_raster_epsg(raster_path)
+    aligned_vector = reproject_vector_to_epsg(vector_path, raster_epsg, job_id)
+
+    with fiona.open(aligned_vector) as src:
+        geoms = [shape(feat["geometry"]) for feat in src]
+    if not geoms:
+        return None
+    geom = unary_union(geoms)
+
+    with rasterio.open(raster_path) as rsrc:
+        inv = ~rsrc.transform
+
+    # shapely's affine matrix order is [a, b, d, e, xoff, yoff]
+    return affinity.affine_transform(geom, [inv.a, inv.b, inv.d, inv.e, inv.c, inv.f])
+
+
+def _center_latitude(raster_path: str):
+    """The raster's center latitude in degrees — directly for a geographic
+    CRS, or by projecting an EPSG:3857 raster's center back to EPSG:4326.
+    None for any other projected CRS (not the Web-Mercator-style distortion
+    this is for, and not a CRS this pipeline expects as a direct upload)."""
+    with rasterio.open(raster_path) as src:
+        crs = src.crs
+        bounds = src.bounds
+    cx = (bounds.left + bounds.right) / 2
+    cy = (bounds.top + bounds.bottom) / 2
+    if crs.is_geographic:
+        return cy
+    if crs.to_epsg() == 3857:
+        from pyproj import Transformer
+        transformer = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+        _, lat = transformer.transform(cx, cy)
+        return lat
+    return None
+
+
+def web_mercator_scale_factor(raster_path: str) -> float:
+    """1.0 for any raster except one that is, or is about to become
+    (resample_to_gsd_if_needed reprojecting a geographic source), EPSG:3857
+    — Web Mercator's scale factor there is 1/cos(lat), ~1.19-1.22x at
+    Uruguay's latitude: a map-unit distance there overstates true ground
+    distance by that much, purely as a function of how far the location is
+    from the equator (has nothing to do with resolution or warping choices
+    — every EPSG:3857 raster has this, uniformly across the frame at the
+    scale real orthomosaics span). Multiply a TRUE-meters value by this to
+    get the equivalent distance/resolution in the raster's own map units;
+    divide a raw map-unit distance by this to get true meters. Used by
+    get_pixel_size_cm (reading) and resample_to_gsd_if_needed (writing) so
+    neither silently treats "3857 meters" as true ground meters — the same
+    distortion get_pixel_size_cm already corrected for geographic (degree)
+    rasters, just via a different formula since 3857 is nominally metric."""
+    lat = _center_latitude(raster_path)
+    if lat is None:
+        return 1.0
+    import math
+    return 1.0 / math.cos(math.radians(lat))
+
+
 def get_pixel_size_cm(raster_path: str) -> float:
     """Real-world ground sample distance in cm/pixel — geodesically
     accurate even for rasters in a geographic (degrees) CRS, where the raw
-    pixel_size in degrees isn't directly comparable to a cm target."""
+    pixel_size in degrees isn't directly comparable to a cm target, and for
+    EPSG:3857 rasters, where the raw pixel_size in map-meters overstates
+    true ground distance by web_mercator_scale_factor's latitude-dependent
+    amount."""
     with rasterio.open(raster_path) as src:
         transform = src.transform
         crs = src.crs
@@ -115,6 +201,8 @@ def get_pixel_size_cm(raster_path: str) -> float:
         _, _, dist_m = geod.inv(x0, y0, x1, y1)
     else:
         dist_m = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+        if crs.to_epsg() == 3857:
+            dist_m /= web_mercator_scale_factor(raster_path)
     return dist_m * 100
 
 
@@ -134,13 +222,21 @@ def resample_to_gsd_if_needed(input_tiff: str, target_gsd_cm: float, job_id: str
     target_m = target_gsd_cm / 100
     with rasterio.open(input_tiff) as src:
         crs = src.crs
+    # xRes/yRes are in the *destination* CRS's units. The destination is
+    # EPSG:3857 either because the source already is, or (geographic
+    # source) because we're about to reproject it there — either way, a
+    # straight target_m would make each pixel target_m *map* units wide,
+    # which is NOT target_m of true ground distance once Web Mercator's
+    # scale factor is in play. web_mercator_scale_factor is 1.0 for every
+    # other CRS, so this is a no-op there.
+    k = web_mercator_scale_factor(input_tiff)
     warp_kwargs = dict(
-        xRes=target_m, yRes=target_m, resampleAlg="bilinear",
+        xRes=target_m * k, yRes=target_m * k, resampleAlg="bilinear",
         creationOptions=["BIGTIFF=YES", "TILED=YES", "COMPRESS=LZW"],
     )
     if crs.is_geographic:
-        # xRes/yRes are in the *destination* CRS's units — a geographic
-        # source has no meaningful "meters" resolution, so reproject to a
+        # A geographic source has no meaningful "meters" resolution at all
+        # (degrees aren't comparable to a cm target), so reproject to a
         # metric CRS (Web Mercator) as part of the same warp.
         warp_kwargs["dstSRS"] = "EPSG:3857"
     result = gdal.Warp(out_path, input_tiff, **warp_kwargs)
@@ -213,104 +309,127 @@ def get_bbox_4326(src_path: str) -> list[float]:
         src_crs, dst_crs, bounds.left, bounds.bottom, bounds.right, bounds.top
     )
     return [left, bottom, right, top]
-"""
-PATCH para geo_utils.py — agregar esta función junto a extract_vector_to_shp
-"""
 
-def points_to_density_cog(features: list, ref_raster: str, job_id: str,
-                          resolution: float | None = None,
-                          cell_size_m: float = 15.0) -> str:
+
+def _build_engine():
+    """Same connection convention as workers/vector's own _build_engine —
+    kept as a separate copy here rather than a shared import since the two
+    workers are deployed independently.
+
+    NullPool + explicit dispose() in every caller: the Cloud SQL instance
+    backing this project (db-f1-micro) has a very low max_connections
+    ceiling shared by every worker's own psycopg2 pool. A pooled SQLAlchemy
+    engine created fresh per call and never disposed leaves connections
+    open on a warm Cloud Run instance for as long as it stays alive between
+    jobs — on this instance size that's enough to intermittently starve
+    other services of a connection slot."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+    host     = os.getenv("DB_HOST", "127.0.0.1")
+    password = os.getenv("DB_PASSWORD")
+    dbname   = os.getenv("DB_NAME", "timbermap")
+    user     = os.getenv("DB_USER", "postgres")
+    if host.startswith("/cloudsql"):
+        url = f"postgresql+psycopg2://{user}:{password}@/{dbname}?host={host}"
+    else:
+        port = os.getenv("DB_PORT", "5432")
+        url  = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{dbname}"
+    return create_engine(url, poolclass=NullPool)
+
+
+def push_grid_to_postgis(gdf, schema: str, table: str):
+    """Pushes a grid GeoDataFrame to PostGIS so it can be served as vector
+    tiles instead of shipped to the browser as a flat file — needed for any
+    result that can have far more features than a browser should download
+    at once (e.g. a per-cell crown count grid over a large image)."""
+    from sqlalchemy import text
+    engine = _build_engine()
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
+            conn.commit()
+        gdf.to_postgis(table, engine, schema=schema, if_exists="replace", index=False)
+    finally:
+        engine.dispose()
+
+
+def build_count_grid(features: list, prob_raster: str, aoi_shp: str | None,
+                      epsg: int, cell_size_m: float = 20.0):
     """
-    Rasterizes point features into a density COG.
-    Each pixel value = number of points falling in that cell.
+    Aggregates point features into a cell_size_m x cell_size_m fishnet grid,
+    counting how many points fall in each cell. Used instead of shipping raw
+    points to the browser when a single image can produce hundreds of
+    thousands of detections (e.g. tree crown counting) — a few thousand grid
+    cells render far better than that many individual point features, and
+    the count-per-cell is arguably the more useful signal anyway.
 
-    Cell size defaults to cell_size_m (real-world meters, converted to the
-    raster's own CRS units under the hood) rather than the source raster's
-    native pixel size — at native resolution (often <10cm) almost every
-    cell holds 0 or 1 point, which renders as near-binary noise instead of
-    a readable density surface. ~15m cells give each cell a meaningful
-    count while still resolving individual clusters at a useful zoom.
-    Pass `resolution` directly (in the raster's own CRS units) to override.
+    Clipped to aoi_shp when given (same AOI already applied to the points
+    themselves), otherwise built over the full raster extent. Cells with a
+    zero count are dropped — with a real crown count layer most of a large
+    image's grid is typically non-empty forest, but any bare/empty area
+    would otherwise pad the tile payload with meaningless cells.
+
+    Returns a GeoDataFrame with columns [cell_id, count, geometry] in the
+    raster's own CRS (matching `epsg`), or an empty GeoDataFrame if nothing
+    to aggregate.
     """
-    import subprocess
-    import tempfile
+    import geopandas as gpd
+    import pandas as pd
+    import numpy as np
+    from shapely.geometry import box, shape
 
-    if not features:
-        raise ValueError("No features to rasterize")
+    with rasterio.open(prob_raster) as src:
+        raster_crs = src.crs
+        minx, miny, maxx, maxy = src.bounds
 
-    # Write points as GeoJSON
-    tmp_geojson = f"/tmp/{job_id}_density_pts.geojson"
-    import json as _json
-    fc = {"type": "FeatureCollection", "features": features}
-    with open(tmp_geojson, "w") as f:
-        _json.dump(fc, f)
+    aoi_union = None
+    if aoi_shp:
+        aoi = gpd.read_file(aoi_shp)
+        if aoi.crs is None:
+            aoi = aoi.set_crs(raster_crs)
+        elif raster_crs and aoi.crs.to_epsg() != raster_crs.to_epsg():
+            aoi = aoi.to_crs(raster_crs)
+        aoi_union = aoi.unary_union
+        minx, miny, maxx, maxy = aoi_union.bounds
 
-    # Get ref raster info
-    with rasterio.open(ref_raster) as src:
-        left   = src.bounds.left
-        bottom = src.bounds.bottom
-        right  = src.bounds.right
-        top    = src.bounds.top
-        epsg   = src.crs.to_epsg() if src.crs else 4326
+    if raster_crs and raster_crs.is_geographic:
+        # cell_size_m is real-world meters — convert to degrees at this
+        # extent's latitude (same approximation used in points_to_density_cog).
+        center_lat = miny + (maxy - miny) / 2
+        meter_per_deg_lat = 111320.0
+        meter_per_deg_lon = 111320.0 * np.cos(np.radians(center_lat))
+        cell_x = cell_size_m / meter_per_deg_lon
+        cell_y = cell_size_m / meter_per_deg_lat
+    else:
+        cell_x = cell_y = cell_size_m
 
-        if resolution is not None:
-            res = resolution
-        elif src.crs and src.crs.is_geographic:
-            # Convert the desired meter cell size to degrees at this
-            # raster's latitude (same approximation used elsewhere for
-            # geographic-CRS pixel-area math).
-            import math
-            center_lat = bottom + (top - bottom) / 2
-            meter_per_deg_lat = 111320.0
-            meter_per_deg_lon = 111320.0 * math.cos(math.radians(center_lat))
-            res = cell_size_m / max(meter_per_deg_lat, meter_per_deg_lon)
-        else:
-            res = cell_size_m
+    xs = np.arange(minx, maxx, cell_x)
+    ys = np.arange(miny, maxy, cell_y)
+    if len(xs) == 0 or len(ys) == 0:
+        return gpd.GeoDataFrame({"cell_id": [], "count": []}, geometry=[], crs=raster_crs)
 
-    raw_tif = f"/tmp/{job_id}_density_raw.tif"
-    cog_tif = f"/tmp/{job_id}_density_cog.tif"
+    cells = [box(x, y, x + cell_x, y + cell_y) for x in xs for y in ys]
+    grid = gpd.GeoDataFrame({"cell_id": range(len(cells))}, geometry=cells, crs=raster_crs)
 
-    # Rasterize: count points per pixel
-    cmd = [
-        "gdal_rasterize",
-        "-burn", "1",
-        "-add",                         # accumulate (count) per pixel
-        "-tr", str(res), str(res),
-        "-te", str(left), str(bottom), str(right), str(top),
-        "-a_srs", f"EPSG:{epsg}",
-        "-ot", "Float32",
-        "-of", "GTiff",
-        "-co", "COMPRESS=DEFLATE",
-        "-co", "TILED=YES",
-        "-co", "BLOCKXSIZE=512",
-        "-co", "BLOCKYSIZE=512",
-        tmp_geojson, raw_tif,
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"gdal_rasterize failed: {r.stderr[:400]}")
+    if aoi_union is not None:
+        grid = grid[grid.geometry.intersects(aoi_union)].copy()
+        grid["geometry"] = grid.geometry.intersection(aoi_union)
+        grid = grid[~grid.geometry.is_empty]
 
-    # Warp → COG (GoogleMapsCompatible tiling for web display)
-    result = gdal.Warp(
-        cog_tif, raw_tif,
-        format="COG",
-        creationOptions=[
-            "BLOCKSIZE=256", "COMPRESS=DEFLATE",
-            "TILING_SCHEME=GoogleMapsCompatible", "BIGTIFF=YES",
-        ],
-    )
-    result = None
+    if features:
+        pts = gpd.GeoDataFrame(
+            geometry=[shape(f["geometry"]) for f in features], crs=f"EPSG:{epsg}",
+        )
+        if raster_crs and pts.crs.to_epsg() != raster_crs.to_epsg():
+            pts = pts.to_crs(raster_crs)
+        joined = gpd.sjoin(pts, grid[["cell_id", "geometry"]], how="inner", predicate="within")
+        counts = joined.groupby("cell_id").size()
+    else:
+        counts = pd.Series(dtype=int)
 
-    # Cleanup temp files
-    import os as _os
-    for p in [tmp_geojson, raw_tif]:
-        try:
-            _os.remove(p)
-        except OSError:
-            pass
-
-    log.info("Density COG → %s  (res=%.4f, epsg=%d, %d points)", cog_tif, res, epsg, len(features))
-    return cog_tif
+    grid["count"] = grid["cell_id"].map(counts).fillna(0).astype(int)
+    grid = grid[grid["count"] > 0].reset_index(drop=True)
+    return grid
 
 
 def geojson_to_shp(geojson_path: str, job_id: str) -> str:

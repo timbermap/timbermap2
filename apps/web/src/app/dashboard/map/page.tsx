@@ -10,37 +10,90 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import MapboxDraw from '@mapbox/mapbox-gl-draw'
 import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css'
 
-import { cogProtocol } from '@geomatico/maplibre-cog-protocol'
+import { cogProtocol, setColorFunction } from '@geomatico/maplibre-cog-protocol'
+import AnnotationMode from '@/components/annotation/AnnotationMode'
 
 type Layer = {
   id: string
   name: string
-  type: 'raster' | 'vector'
+  type: 'raster' | 'vector' | 'tiles'
+  output_type?: string
   cog_url?: string
   tiles_url?: string
   epsg: string | null
   visible: boolean
   opacity: number
   bbox?: [number, number, number, number] | null
+  num_bands?: number | null
 }
 
 type MLOutput = {
   id: string
   name: string
-  type: 'raster' | 'vector' | null
+  type: 'raster' | 'vector' | 'tiles' | null
+  // Distinguishes the two things a 'tiles' output can be — the aggregated
+  // count grid (choropleth + count labels) vs raw detection points (plain
+  // dots) — both are served the same way (a vector tile source), but need
+  // different paint since points have no `count` property to color by.
+  output_type?: string
   cog_url?: string
   geojson_url?: string
+  tiles_url?: string
   epsg: number | null
   bbox: [number, number, number, number] | null
   opacity: number
   visible: boolean
   image_id?: string | null
+  model_id?: string | null
+  classes?: string[]
+  classStats?: Record<string, { count: number; area_ha: number }>
+  download_url?: string | null
 }
+
+// Crown-count grid choropleth — cells step through this scale by count so
+// dense clusters stand out from sparse ones at a glance. More crowns = green
+// (healthy/dense), fewer = red (sparse/gap) — index 0 is the (unused) base
+// color for a count below the first stop, which never occurs since empty
+// cells are dropped before this ever renders.
+const GRID_COUNT_COLORS = ['#FEE2E2', '#F87171', '#FACC15', '#84CC16', '#16A34A']
+const GRID_COUNT_STOPS  = [1, 5, 15, 40]
+
+// Calidad de Cosecha MdP counts SURVIVORS after a harvest + herbicide pass —
+// the opposite good/bad direction (fewer = the treatment worked) and a much
+// lower density than a standard crown count, so it gets its own inverted,
+// tighter-banded scale instead of the generic one above.
+const CALIDAD_COSECHA_MODEL_ID = '318af4bf-bb04-485d-9252-86bd3c282898'
+const SURVIVOR_COUNT_COLORS = ['#DCFCE7', '#4ADE80', '#FDE047', '#FB923C', '#DC2626']
+const SURVIVOR_COUNT_STOPS  = [1, 3, 6, 12]
+
+function gridColorConfig(modelId?: string | null) {
+  if (modelId === CALIDAD_COSECHA_MODEL_ID) {
+    return {
+      colors: SURVIVOR_COUNT_COLORS, stops: SURVIVOR_COUNT_STOPS,
+      legendTitle: 'Survivors per 20×20m cell (fewer = better)',
+      legendLabels: ['1–2', '3–5', '6–11', '12+'],
+    }
+  }
+  return {
+    colors: GRID_COUNT_COLORS, stops: GRID_COUNT_STOPS,
+    legendTitle: 'Crowns per 20×20m cell',
+    legendLabels: ['1–4', '5–14', '15–39', '40+'],
+  }
+}
+
+// Client-side raster display tuning applied via the COG protocol's
+// setColorFunction — brightness/contrast on the already-loaded RGB bytes,
+// bandOrder lets the 3 loaded channels be viewed in a different order
+// (e.g. spot a channel-specific artifact). Defaults are the identity: no
+// adjustment, bands in their natural R,G,B order.
+type RasterAdjust = { brightness: number; contrast: number; bandOrder: [number, number, number] }
+const DEFAULT_RASTER_ADJUST: RasterAdjust = { brightness: 0, contrast: 1, bandOrder: [0, 1, 2] }
 
 type AOIFeature = {
   id: string
   geometry: GeoJSON.Geometry
-  area_km2: number
+  area_ha: number
+  selfIntersecting: boolean
 }
 
 function makeBasemap(tileUrl: string, attribution: string, maxzoom = 19): StyleSpecification {
@@ -97,22 +150,74 @@ const BASEMAPS: BasemapDef[] = [
 
 const VECTOR_COLORS = ['#F59E0B', '#3B82F6', '#EF4444', '#8B5CF6', '#EC4899', '#14B8A6']
 
+// Shared with the classified-output renderer below: any output whose
+// GeoJSON tags features with one of these 'class' values (Environment
+// Segmentation, Vegetation Coverage & Gaps, Crop Row & Gap Analysis,
+// Change Detection) gets colored + gets a legend — plain vector outputs
+// (points/lines/AOI shapes) don't have a 'class' property and fall back
+// to a single flat color with no legend.
+const ENV_CLASS_COLORS: Record<string, string> = {
+  vegetation: '#3A7A3F', bare_soil: '#B08D57', water: '#4285C8', gap: '#DC2626',
+  loss: '#DC2626', gain: '#16A34A',
+}
+const ENV_CLASS_LABELS: Record<string, string> = {
+  vegetation: 'Vegetation', bare_soil: 'Bare soil', water: 'Water',
+  gap: 'Gap / missing coverage', loss: 'Loss', gain: 'Gain',
+}
+
 // ── Palette tokens ────────────────────────────────────────────────────────────
 // Panel background: very light green. Teal accents remain brand colors.
 const P = {
   bg:       '#F4F9F8',   // very light teal-white
   bgHover:  '#E8F4F2',   // slightly deeper on hover
   border:   '#D4EAE7',   // soft teal border
-  borderMd: '#A0CECC',   // medium teal border
-  header:   '#EEF7F6',   // header slightly deeper
-  text:     '#1A2624',   // near black for primary text
-  textMid:  '#3D7A72',   // teal for mid-emphasis
-  textLow:  '#6AA8A0',   // lighter teal for low-emphasis
-  active:   '#D6EEED',   // active state bg
-  activeBdr:'#A0CECC',
+  borderMd: '#D8E3D2',   // medium teal border
+  header:   '#F4F6F1',   // header slightly deeper
+  text:     '#223027',   // near black for primary text
+  textMid:  '#4B6355',   // teal for mid-emphasis
+  textLow:  '#8FAE96',   // lighter teal for low-emphasis
+  active:   '#C9DCC3',   // active state bg
+  activeBdr:'#D8E3D2',
 }
 
-function calcAreaKm2(coords: number[][]): number {
+// Registers a per-pixel color function for a COG URL (keyed by the raw
+// URL, no 'cog://' prefix) — contrast/brightness on the bytes already
+// decoded from the tile, and bandOrder remaps which of the 3 loaded
+// channels lands on R/G/B. Tiles already cached by maplibre won't pick
+// this up on their own — callers must also force a re-fetch (remove +
+// re-add the source) after calling this with new settings.
+//
+// Only called when the user has actually moved a slider away from the
+// defaults (see callers) — registering a custom color function bypasses
+// the library's own nodata-aware transparency handling, so the untouched
+// default case is left alone entirely to avoid regressing it. When a
+// custom function IS active, nodata is honored via the metadata argument
+// so image borders/masked areas stay transparent instead of turning solid
+// black once brightness/contrast shifts them off zero.
+function applyRasterAdjust(cogUrl: string, adjust: RasterAdjust) {
+  const { brightness, contrast, bandOrder } = adjust
+  setColorFunction(cogUrl, (pixel, color, metadata) => {
+    const nd = metadata?.noData
+    if (nd != null && pixel[0] === nd && pixel[1] === nd && pixel[2] === nd) {
+      color.set([0, 0, 0, 0])
+      return
+    }
+    for (let i = 0; i < 3; i++) {
+      const raw = pixel[bandOrder[i]] ?? pixel[i] ?? 0
+      color[i] = Math.max(0, Math.min(255, (raw - 128) * contrast + 128 + brightness))
+    }
+    color[3] = pixel.length > 3 ? (pixel[3] ?? 255) : 255
+  })
+}
+
+function isDefaultRasterAdjust(adjust: RasterAdjust): boolean {
+  return adjust.brightness === 0 && adjust.contrast === 1
+    && adjust.bandOrder[0] === 0 && adjust.bandOrder[1] === 1 && adjust.bandOrder[2] === 2
+}
+
+// Every other area figure in the app (images, vectors, job summaries) is in
+// hectares — this used to report km², the one place that didn't match.
+function calcAreaHa(coords: number[][]): number {
   const R = 6371
   let area = 0
   for (let i = 0; i < coords.length - 1; i++) {
@@ -120,11 +225,39 @@ function calcAreaKm2(coords: number[][]): number {
     area += (x2 - x1) * (y2 + y1)
   }
   const latMid = coords.reduce((s, c) => s + c[1], 0) / coords.length
-  return Math.round(Math.abs(area / 2) * (Math.PI / 180) * R * (Math.PI / 180) * R * Math.cos((latMid * Math.PI) / 180) * 100) / 100
+  const km2 = Math.abs(area / 2) * (Math.PI / 180) * R * (Math.PI / 180) * R * Math.cos((latMid * Math.PI) / 180)
+  return Math.round(km2 * 100 * 100) / 100
+}
+
+// A hand-drawn polygon can cross itself (a misplaced vertex making a
+// bowtie shape) — invalid geometry that either breaks the AOI clip
+// downstream or silently clips to the wrong area. Small n (hand-drawn),
+// so a plain O(n²) segment check is more than fast enough.
+function segmentsIntersect(p1: number[], p2: number[], p3: number[], p4: number[]): boolean {
+  const cross = (a: number[], b: number[], c: number[]) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+  const d1 = cross(p3, p4, p1), d2 = cross(p3, p4, p2)
+  const d3 = cross(p1, p2, p3), d4 = cross(p1, p2, p4)
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+}
+function isSelfIntersecting(ring: number[][]): boolean {
+  const pts = ring.slice(0, -1) // drop the closing point (== first point)
+  const n = pts.length
+  if (n < 4) return false
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const shareVertex = j === i || (i + 1) % n === j || (j + 1) % n === i
+      if (shareVertex) continue
+      if (segmentsIntersect(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n])) return true
+    }
+  }
+  return false
 }
 
 // ── Layer popover ─────────────────────────────────────────────────────────────
-function LayerPopover({ layer, onClose, onZoomTo, onOpacityChange, anchorRef, isVector, currentColor, onColorChange }: {
+function LayerPopover({
+  layer, onClose, onZoomTo, onOpacityChange, anchorRef, isVector, currentColor, onColorChange,
+  rasterAdjust, onRasterAdjustChange, numBands,
+}: {
   layer: Layer
   onClose: () => void
   onZoomTo: (l: Layer) => void
@@ -133,7 +266,12 @@ function LayerPopover({ layer, onClose, onZoomTo, onOpacityChange, anchorRef, is
   isVector?: boolean
   currentColor?: string
   onColorChange?: (color: string) => void
+  rasterAdjust?: RasterAdjust
+  onRasterAdjustChange?: (id: string, adjust: RasterAdjust) => void
+  numBands?: number | null
 }) {
+  const adjust = rasterAdjust || DEFAULT_RASTER_ADJUST
+  const patchAdjust = (patch: Partial<RasterAdjust>) => onRasterAdjustChange?.(layer.id, { ...adjust, ...patch })
   const rect = anchorRef.current?.getBoundingClientRect()
   const top  = rect ? rect.top : 0
   const left = rect ? rect.right + 8 : 0
@@ -151,18 +289,81 @@ function LayerPopover({ layer, onClose, onZoomTo, onOpacityChange, anchorRef, is
         <div className="px-4 py-3">
           <div className="flex justify-between items-center mb-2">
             <span className="text-xs font-medium" style={{ color: P.textMid }}>Opacity</span>
-            <span className="text-xs font-semibold text-[#3D7A72] tabular-nums">{Math.round(layer.opacity * 100)}%</span>
+            <span className="text-xs font-semibold text-[#4B6355] tabular-nums">{Math.round(layer.opacity * 100)}%</span>
           </div>
           <div className="relative h-5 flex items-center">
             <div className="absolute w-full h-1" style={{ background: P.border, borderRadius: 99 }} />
-            <div className="absolute h-1 bg-[#3D7A72]" style={{ width: `${layer.opacity * 100}%`, borderRadius: 99 }} />
+            <div className="absolute h-1 bg-[#4B6355]" style={{ width: `${layer.opacity * 100}%`, borderRadius: 99 }} />
             <input type="range" min={0} max={1} step={0.05} value={layer.opacity}
               onChange={e => onOpacityChange(layer.id, parseFloat(e.target.value))}
               className="absolute w-full opacity-0 cursor-pointer h-5" style={{ margin: 0 }} />
-            <div className="absolute w-3 h-3 bg-[#3D7A72] shadow-lg pointer-events-none"
+            <div className="absolute w-3 h-3 bg-[#4B6355] shadow-lg pointer-events-none"
               style={{ left: `calc(${layer.opacity * 100}% - 6px)`, borderRadius: 99, border: `2px solid ${P.bg}` }} />
           </div>
         </div>
+        {layer.type === 'raster' && onRasterAdjustChange && (
+          <div className="px-4 py-3" style={{ borderTop: `1px solid ${P.border}` }}>
+            <div className="flex justify-between items-center mb-2">
+              <span className="text-xs font-medium" style={{ color: P.textMid }}>Contrast</span>
+              <span className="text-xs font-semibold text-[#4B6355] tabular-nums">{adjust.contrast.toFixed(1)}×</span>
+            </div>
+            <div className="relative h-5 flex items-center mb-3">
+              <div className="absolute w-full h-1" style={{ background: P.border, borderRadius: 99 }} />
+              <div className="absolute h-1 bg-[#4B6355]" style={{ width: `${((adjust.contrast - 0.5) / 1.5) * 100}%`, borderRadius: 99 }} />
+              <input type="range" min={0.5} max={2} step={0.1} value={adjust.contrast}
+                onChange={e => patchAdjust({ contrast: parseFloat(e.target.value) })}
+                className="absolute w-full opacity-0 cursor-pointer h-5" style={{ margin: 0 }} />
+              <div className="absolute w-3 h-3 bg-[#4B6355] shadow-lg pointer-events-none"
+                style={{ left: `calc(${((adjust.contrast - 0.5) / 1.5) * 100}% - 6px)`, borderRadius: 99, border: `2px solid ${P.bg}` }} />
+            </div>
+
+            <div className="flex justify-between items-center mb-2">
+              <span className="text-xs font-medium" style={{ color: P.textMid }}>Brightness</span>
+              <span className="text-xs font-semibold text-[#4B6355] tabular-nums">{adjust.brightness > 0 ? '+' : ''}{adjust.brightness}</span>
+            </div>
+            <div className="relative h-5 flex items-center">
+              <div className="absolute w-full h-1" style={{ background: P.border, borderRadius: 99 }} />
+              <div className="absolute h-1 bg-[#4B6355]" style={{ width: `${((adjust.brightness + 60) / 120) * 100}%`, borderRadius: 99 }} />
+              <input type="range" min={-60} max={60} step={5} value={adjust.brightness}
+                onChange={e => patchAdjust({ brightness: parseFloat(e.target.value) })}
+                className="absolute w-full opacity-0 cursor-pointer h-5" style={{ margin: 0 }} />
+              <div className="absolute w-3 h-3 bg-[#4B6355] shadow-lg pointer-events-none"
+                style={{ left: `calc(${((adjust.brightness + 60) / 120) * 100}% - 6px)`, borderRadius: 99, border: `2px solid ${P.bg}` }} />
+            </div>
+
+            {(adjust.contrast !== 1 || adjust.brightness !== 0) && (
+              <button onClick={() => patchAdjust({ contrast: 1, brightness: 0 })}
+                className="text-[10.5px] font-medium mt-2 cursor-pointer" style={{ color: P.textLow }}>
+                Reset
+              </button>
+            )}
+
+            <div className="mt-3 pt-3" style={{ borderTop: `1px solid ${P.border}` }}>
+              <span className="text-xs font-medium block mb-2" style={{ color: P.textMid }}>
+                Band order{numBands && numBands > 3 ? ` (of ${numBands} bands loaded)` : ''}
+              </span>
+              <div className="flex gap-2">
+                {(['R', 'G', 'B'] as const).map((ch, i) => (
+                  <div key={ch} className="flex-1">
+                    <label className="text-[10px] font-semibold block mb-1" style={{ color: P.textLow }}>{ch}</label>
+                    <select value={adjust.bandOrder[i]}
+                      onChange={e => {
+                        const next = [...adjust.bandOrder] as [number, number, number]
+                        next[i] = parseInt(e.target.value)
+                        patchAdjust({ bandOrder: next })
+                      }}
+                      className="w-full text-xs px-1.5 py-1 cursor-pointer"
+                      style={{ borderRadius: 6, border: `1px solid ${P.borderMd}`, background: '#fff', color: P.text }}>
+                      <option value={0}>1</option>
+                      <option value={1}>2</option>
+                      <option value={2}>3</option>
+                    </select>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
         {isVector && onColorChange && (
           <div className="px-4 py-2.5" style={{ borderTop: `1px solid ${P.border}` }}>
             <span className="text-xs font-medium block mb-2" style={{ color: P.textMid }}>Color</span>
@@ -218,7 +419,7 @@ function Accordion({ title, icon, badge, children, defaultOpen = false, allVisib
           {icon && <span className="flex-shrink-0 w-3.5" style={{ color: P.textLow }}>{icon}</span>}
           <span className="text-[10px] font-bold tracking-widest uppercase flex-1 truncate" style={{ color: P.textMid }}>{title}</span>
           {badge !== undefined && badge > 0 && (
-            <span className="text-[10px] px-1.5 py-0.5 font-semibold tabular-nums flex-shrink-0" style={{ background: '#D6EEED', color: P.textMid, borderRadius: 99 }}>
+            <span className="text-[10px] px-1.5 py-0.5 font-semibold tabular-nums flex-shrink-0" style={{ background: '#C9DCC3', color: P.textMid, borderRadius: 99 }}>
               {badge}
             </span>
           )}
@@ -262,7 +463,11 @@ function Accordion({ title, icon, badge, children, defaultOpen = false, allVisib
 }
 
 // ── Layer row ─────────────────────────────────────────────────────────────────
-function LayerRow({ layer, colorDot, onToggle, onZoomTo, onOpacityChange, isVector, onColorChange }: {
+function LayerRow({
+  layer, colorDot, onToggle, onZoomTo, onOpacityChange, isVector, onColorChange,
+  legendClasses, legendStats, downloadUrl, downloadName,
+  rasterAdjust, onRasterAdjustChange, numBands, gridModelId,
+}: {
   layer: Layer
   colorDot?: string
   onToggle: () => void
@@ -270,56 +475,137 @@ function LayerRow({ layer, colorDot, onToggle, onZoomTo, onOpacityChange, isVect
   onOpacityChange: (id: string, opacity: number) => void
   isVector?: boolean
   onColorChange?: (id: string, color: string) => void
+  legendClasses?: string[]
+  legendStats?: Record<string, { count: number; area_ha: number }>
+  downloadUrl?: string | null
+  downloadName?: string
+  rasterAdjust?: RasterAdjust
+  onRasterAdjustChange?: (id: string, adjust: RasterAdjust) => void
+  numBands?: number | null
+  gridModelId?: string | null
 }) {
   const [showPopover, setShowPopover] = useState(false)
+  const [legendOpen, setLegendOpen] = useState(true)
   const btnRef = useRef<HTMLButtonElement | null>(null)
 
+  function handleDownload(e: React.MouseEvent) {
+    e.stopPropagation()
+    if (!downloadUrl) return
+    const a = document.createElement('a')
+    a.href = downloadUrl
+    a.download = downloadName || ''
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }
+
   return (
-    <div className="relative group flex items-center gap-2.5 pl-8 pr-3 py-2 transition-colors"
+    <div className="relative group flex flex-col gap-1.5 pl-8 pr-3 py-2 transition-colors"
       style={{ background: 'transparent' }}
       onMouseEnter={e => (e.currentTarget.style.background = P.bgHover)}
       onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}>
 
-      <button onClick={onToggle}
-        className="w-3.5 h-3.5 flex-shrink-0 border transition-all flex items-center justify-center"
-        style={{
-          borderRadius: 4,
-          borderColor: layer.visible ? '#3D7A72' : P.borderMd,
-          background: layer.visible ? '#3D7A72' : 'transparent',
-        }}>
-        {layer.visible && (
-          <svg viewBox="0 0 10 8" fill="none" className="w-2.5 h-2.5">
-            <polyline points="1,4 3.5,6.5 9,1" stroke="white" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-          </svg>
+      <div className="flex items-center gap-2.5">
+        <button onClick={onToggle}
+          className="w-3.5 h-3.5 flex-shrink-0 border transition-all flex items-center justify-center"
+          style={{
+            borderRadius: 4,
+            borderColor: layer.visible ? '#4B6355' : P.borderMd,
+            background: layer.visible ? '#4B6355' : 'transparent',
+          }}>
+          {layer.visible && (
+            <svg viewBox="0 0 10 8" fill="none" className="w-2.5 h-2.5">
+              <polyline points="1,4 3.5,6.5 9,1" stroke="white" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+          )}
+        </button>
+
+        {colorDot && (
+          <div className="w-2 h-2 flex-shrink-0" style={{ borderRadius: 99, backgroundColor: colorDot }} />
         )}
-      </button>
 
-      {colorDot && (
-        <div className="w-2 h-2 flex-shrink-0" style={{ borderRadius: 99, backgroundColor: colorDot }} />
-      )}
-
-      <div className={`flex-1 min-w-0 ${layer.bbox ? 'cursor-pointer' : 'cursor-default'}`}
-        onClick={() => { if (layer.bbox) onZoomTo(layer) }}>
-        <p className="text-xs font-medium truncate transition-colors"
-          style={{ color: layer.visible ? P.text : P.textLow }}>
-          {layer.name}
-        </p>
-        <div className="flex items-center gap-1.5 mt-0.5">
-          <div className="w-8 h-0.5 overflow-hidden" style={{ borderRadius: 99, background: P.border }}>
-            <div className="h-full bg-[#3D7A72]/50 transition-all" style={{ width: `${layer.opacity * 100}%`, borderRadius: 99 }} />
+        <div className={`flex-1 min-w-0 ${layer.bbox ? 'cursor-pointer' : 'cursor-default'}`}
+          onClick={() => { if (layer.bbox) onZoomTo(layer) }}>
+          <p className="text-xs font-medium truncate transition-colors"
+            style={{ color: layer.visible ? P.text : P.textLow }}>
+            {layer.name}
+          </p>
+          <div className="flex items-center gap-1.5 mt-0.5">
+            <div className="w-8 h-0.5 overflow-hidden" style={{ borderRadius: 99, background: P.border }}>
+              <div className="h-full bg-[#4B6355]/50 transition-all" style={{ width: `${layer.opacity * 100}%`, borderRadius: 99 }} />
+            </div>
+            <span className="text-[10px] font-mono" style={{ color: P.textLow }}>{layer.epsg || '—'}</span>
           </div>
-          <span className="text-[10px] font-mono" style={{ color: P.textLow }}>{layer.epsg || '—'}</span>
         </div>
+
+        {!!downloadUrl && (
+          <button onClick={handleDownload} title="Download layer"
+            className="flex items-center justify-center w-6 h-6 transition-all flex-shrink-0 opacity-0 group-hover:opacity-100 hover:bg-[#C9DCC3]"
+            style={{ borderRadius: 6, color: P.textLow }}>
+            <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>
+            </svg>
+          </button>
+        )}
+
+        <button ref={btnRef}
+          onClick={e => { e.stopPropagation(); setShowPopover(s => !s) }}
+          className="flex items-center justify-center w-6 h-6 transition-all flex-shrink-0 hover:bg-[#C9DCC3]"
+          style={{ borderRadius: 6, color: P.textLow }}>
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
+          </svg>
+        </button>
       </div>
 
-      <button ref={btnRef}
-        onClick={e => { e.stopPropagation(); setShowPopover(s => !s) }}
-        className="flex items-center justify-center w-6 h-6 transition-all flex-shrink-0 hover:bg-[#D6EEED]"
-        style={{ borderRadius: 6, color: P.textLow }}>
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-          <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
-        </svg>
-      </button>
+      {layer.type === 'tiles' && layer.output_type !== 'points_tiles' && (() => {
+        const gc = gridColorConfig(gridModelId)
+        return (
+          <div className="pl-6">
+            <div className="mt-1.5 py-2 px-2.5 flex flex-col gap-1" style={{ background: P.bg, borderRadius: 9 }}>
+              <span className="text-[10.5px] font-semibold mb-0.5" style={{ color: '#405448' }}>{gc.legendTitle}</span>
+              {gc.legendLabels.map((label, i) => (
+                <div key={label} className="flex items-center gap-2 text-[11px]">
+                  <span className="w-2.5 h-2.5 flex-shrink-0" style={{ borderRadius: 3, background: gc.colors[i + 1] }} />
+                  <span style={{ color: P.textMid }}>{label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )
+      })()}
+
+      {!!legendClasses?.length && (
+        <div className="pl-6">
+          <button onClick={() => setLegendOpen(o => !o)}
+            className="flex items-center gap-1.5 text-[10.5px] font-semibold cursor-pointer"
+            style={{ color: '#405448' }}>
+            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.6"
+              style={{ width: 9, height: 9, transform: legendOpen ? 'rotate(90deg)' : 'none', transition: 'transform .15s' }}>
+              <polyline points="3,1 7,5 3,9"/>
+            </svg>
+            {legendClasses.length} {legendClasses.length === 1 ? 'class' : 'classes'}
+          </button>
+          {legendOpen && (
+            <div className="mt-1.5 py-2 px-2.5 flex flex-col gap-1.5" style={{ background: P.bg, borderRadius: 9 }}>
+              {legendClasses.map(c => {
+                const stat = legendStats?.[c]
+                return (
+                  <div key={c} className="flex items-center gap-2 text-[11px]">
+                    <span className="w-2.5 h-2.5 flex-shrink-0" style={{ borderRadius: 3, background: ENV_CLASS_COLORS[c] }}/>
+                    <span className="flex-1" style={{ color: P.textMid }}>{ENV_CLASS_LABELS[c] || c}</span>
+                    {stat && (
+                      <span className="tabular-nums" style={{ color: P.textLow, fontSize: 10.5 }}>
+                        {stat.area_ha >= 0.01 ? `${stat.area_ha.toFixed(2)} ha` : `${stat.count} patch${stat.count === 1 ? '' : 'es'}`}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {showPopover && (
         <LayerPopover layer={layer} onClose={() => setShowPopover(false)}
@@ -327,7 +613,10 @@ function LayerRow({ layer, colorDot, onToggle, onZoomTo, onOpacityChange, isVect
           anchorRef={{ current: btnRef.current }}
           isVector={isVector}
           currentColor={colorDot}
-          onColorChange={onColorChange ? (c) => { onColorChange(layer.id, c); setShowPopover(false) } : undefined} />
+          onColorChange={onColorChange ? (c) => { onColorChange(layer.id, c); setShowPopover(false) } : undefined}
+          rasterAdjust={rasterAdjust}
+          onRasterAdjustChange={onRasterAdjustChange}
+          numBands={numBands} />
       )}
     </div>
   )
@@ -347,6 +636,10 @@ function MapPageInner() {
   const searchParams = useSearchParams()
   const viewAsParam  = searchParams.get('viewAs')
   const focusParam   = searchParams.get('focus')
+  // ?annotate=<job_id>[&cell=<ix>_<iy>] — modo anotación online (superadmin;
+  // el backend revalida el permiso en cada endpoint de /annotation).
+  const annotateParam = searchParams.get('annotate')
+  const cellParam     = searchParams.get('cell')
   const [viewingAsAdmin, setViewingAsAdmin] = useState(false)
   const focusedRef = useRef(false)
   const initialFitRef = useRef(false)
@@ -358,6 +651,7 @@ function MapPageInner() {
 
   const [layers,      setLayers]      = useState<Layer[]>([])
   const [mlOutputs,   setMlOutputs]   = useState<MLOutput[]>([])
+  const [resultsJobLabel, setResultsJobLabel] = useState<string | null>(null)
   const [basemap,     setBasemap]     = useState('satellite')
   const [mapReady,    setMapReady]    = useState(false)
   const [layersLoading, setLayersLoading] = useState(false)
@@ -368,7 +662,20 @@ function MapPageInner() {
   const [aoiName,     setAoiName]     = useState('')
   const [savingAoi,   setSavingAoi]   = useState(false)
   const [aoiSaved,    setAoiSaved]    = useState(false)
+  const [aoiError,    setAoiError]    = useState<string | null>(null)
   const [layerColors, setLayerColors] = useState<Record<string, string>>({})
+  const [rasterAdjust, setRasterAdjustState] = useState<Record<string, RasterAdjust>>({})
+
+  function setRasterAdjust(id: string, adjust: RasterAdjust) {
+    setRasterAdjustState(prev => ({ ...prev, [id]: adjust }))
+    // Adjustment changes the pixel-decoding function for this COG, but
+    // maplibre's raster source caches already-fetched tiles — remove and
+    // re-add both the source and layer so it re-fetches through the
+    // (now-updated) color function instead of showing stale tiles.
+    const sourceId = `source-${id}`, layerId = `layer-${id}`
+    if (map.current?.getLayer(layerId)) map.current.removeLayer(layerId)
+    if (map.current?.getSource(sourceId)) map.current.removeSource(sourceId)
+  }
   const [featurePanel, setFeaturePanel] = useState<{ layerName: string; props: Record<string, unknown> } | null>(null)
   const [loadingRasterSources, setLoadingRasterSources] = useState<Set<string>>(new Set())
   const rasterSourceIds = useRef<Set<string>>(new Set())
@@ -399,9 +706,11 @@ function MapPageInner() {
         setMlOutputs(stored.map((o: MLOutput) => ({
           ...o, opacity: o.opacity ?? 0.85, visible: o.visible ?? true,
         })))
+        setResultsJobLabel(sessionStorage.getItem('ml_outputs_job_label') || null)
       } catch {}
     } else {
       sessionStorage.removeItem('ml_outputs')
+      sessionStorage.removeItem('ml_outputs_job_label')
       setMlOutputs([])
     }
   }, [])
@@ -441,6 +750,18 @@ function MapPageInner() {
     map.current.getCanvas().style.cursor = drawMode ? 'crosshair' : ''
   }, [drawMode, mapReady])
 
+  // Esc cancels an in-progress draw — standard expectation for any draw
+  // tool, and previously the only way out was the sidebar button.
+  useEffect(() => {
+    if (!drawMode) return
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') toggleDrawMode()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawMode])
+
   // Zoom to image from ?bbox= param
   useEffect(() => {
     if (!mapReady || !map.current) return
@@ -456,8 +777,13 @@ function MapPageInner() {
 
   // No explicit ?bbox=/?focus= target: once layers finish loading, fit the
   // view to every visible layer so nothing is left off-screen out of view.
+  // Skipped entirely when arriving from "view results on map" — that flow
+  // already fits to the job's own outputs (see mlInitialFitRef below), and
+  // this effect firing afterward once the account's full layer list loads
+  // was zooming back OUT to fit every image, undoing the job-specific view.
   useEffect(() => {
     if (!mapReady || !map.current || layersLoading || initialFitRef.current) return
+    if (mlOutputs.length > 0) { initialFitRef.current = true; return }
     const params = new URLSearchParams(window.location.search)
     if (params.get('bbox') || params.get('focus')) { initialFitRef.current = true; return }
     const boxes = layers.filter(l => l.visible !== false && l.bbox).map(l => l.bbox as [number, number, number, number])
@@ -469,7 +795,7 @@ function MapPageInner() {
       boxes[0]
     )
     map.current.fitBounds([[minx, miny], [maxx, maxy]], { padding: 80, duration: 900, maxZoom: 18 })
-  }, [layers, mapReady, layersLoading])
+  }, [layers, mapReady, layersLoading, mlOutputs])
 
   // Init map
   useEffect(() => {
@@ -485,15 +811,27 @@ function MapPageInner() {
     map.current.addControl(new maplibregl.ScaleControl(), 'bottom-right')
     draw.current = new MapboxDraw({
       displayControlsDefault: false,
-      controls: { polygon: true, trash: true },
+      // No native polygon/trash buttons — mapbox-gl-draw's own top-right
+      // toolbar duplicated the sidebar's "Draw polygon"/"Clear" buttons,
+      // and driving mode from the native button bypassed the app's
+      // drawMode/aoi React state entirely (no crosshair cursor, no "click
+      // to place points" hint, state silently out of sync). One control
+      // surface — the sidebar — drives this now.
+      controls: {},
       defaultMode: 'simple_select',
       styles: [
         { id: 'gl-draw-polygon-fill', type: 'fill',
           filter: ['all', ['==', '$type', 'Polygon'], ['!=', 'mode', 'static']],
-          paint: { 'fill-color': '#F97316', 'fill-opacity': 0.20 } },
+          // 0.20 read as barely-there against a busy satellite basemap —
+          // bumped up, plus a fixed white halo under the fill so it holds
+          // up over both bright soil and dark canopy instead of only one.
+          paint: { 'fill-color': '#F97316', 'fill-opacity': 0.38 } },
+        { id: 'gl-draw-polygon-stroke-halo', type: 'line',
+          filter: ['all', ['==', '$type', 'Polygon'], ['!=', 'mode', 'static']],
+          paint: { 'line-color': '#fff', 'line-width': 5, 'line-opacity': 0.9 } },
         { id: 'gl-draw-polygon-stroke', type: 'line',
           filter: ['all', ['==', '$type', 'Polygon'], ['!=', 'mode', 'static']],
-          paint: { 'line-color': '#F97316', 'line-width': 2.5, 'line-dasharray': [2, 1] } },
+          paint: { 'line-color': '#F97316', 'line-width': 3, 'line-dasharray': [2, 1] } },
         { id: 'gl-draw-vertex', type: 'circle',
           filter: ['all', ['==', 'meta', 'vertex'], ['==', '$type', 'Point']],
           paint: { 'circle-radius': 6, 'circle-color': '#F97316', 'circle-stroke-width': 2, 'circle-stroke-color': '#fff' } },
@@ -503,16 +841,33 @@ function MapPageInner() {
       ],
     })
     map.current.addControl(draw.current, 'top-right')
+    function applyDrawnFeature(feature: GeoJSON.Feature, resetName: boolean) {
+      if (feature.geometry.type !== 'Polygon') return
+      const coords = (feature.geometry as GeoJSON.Polygon).coordinates[0] as number[][]
+      setAoi({
+        id: String(feature.id), geometry: feature.geometry,
+        area_ha: calcAreaHa(coords), selfIntersecting: isSelfIntersecting(coords),
+      })
+      setAoiSaved(false)
+      setAoiError(null)
+      if (resetName) setAoiName('')
+    }
     map.current.on('draw.create', (e: { features: GeoJSON.Feature[] }) => {
       const feature = e.features[0]
-      if (!feature || feature.geometry.type !== 'Polygon') return
-      const coords = (feature.geometry as GeoJSON.Polygon).coordinates[0] as number[][]
-      setAoi({ id: String(feature.id), geometry: feature.geometry, area_km2: calcAreaKm2(coords) })
-      setAoiName(''); setAoiSaved(false)
+      if (!feature) return
+      applyDrawnFeature(feature, true)
       setTimeout(() => draw.current.changeMode('simple_select'), 0)
       setDrawMode(false)
     })
-    map.current.on('draw.delete', () => { setAoi(null); setDrawMode(false); setAoiSaved(false) })
+    // Fires when a vertex is dragged after the polygon already exists — the
+    // only other way this shape changes besides the initial draw. Without
+    // this, editing a saved-looking shape silently kept saving/measuring
+    // the pre-edit geometry.
+    map.current.on('draw.update', (e: { features: GeoJSON.Feature[] }) => {
+      const feature = e.features[0]
+      if (feature) applyDrawnFeature(feature, false)
+    })
+    map.current.on('draw.delete', () => { setAoi(null); setDrawMode(false); setAoiSaved(false); setAoiError(null) })
 
     map.current.on('click', (e) => {
       const currentLayers = layersRef.current
@@ -533,7 +888,17 @@ function MapPageInner() {
       setFeaturePanel({ layerName: layer?.name || 'Layer', props })
     })
 
-    map.current.on('load', () => setMapReady(true))
+    map.current.on('load', () => {
+      // None of our basemap styles ship a `glyphs` URL (they're plain
+      // raster tiles) — needed for the crown-count grid's per-cell number
+      // labels. Public OpenMapTiles font server; every other layer on this
+      // map still renders client-side from our own data, this only
+      // supplies font glyphs. Must wait for 'load' — calling this before
+      // the style finishes loading throws synchronously and breaks the
+      // whole map.
+      map.current!.setGlyphs('https://fonts.openmaptiles.org/{fontstack}/{range}.pbf')
+      setMapReady(true)
+    })
 
     // Track raster COG sources actively fetching/decoding tiles, so we can
     // show a spinner — large images can take a few seconds to render via
@@ -556,14 +921,24 @@ function MapPageInner() {
       map.current = null
       sessionStorage.removeItem('ml_outputs')
       sessionStorage.removeItem('ml_outputs_pending')
+      sessionStorage.removeItem('ml_outputs_job_label')
     }
   }, [])
 
   // Render regular layers
   useEffect(() => {
     if (!map.current || !mapReady) return
-    const firstMLLayerId = mlOutputs.length > 0 ? `ml-layer-${mlOutputs[0].id}` : undefined
-    const beforeId = firstMLLayerId && map.current.getLayer(firstMLLayerId) ? firstMLLayerId : undefined
+    // Regular image/vector layers must render below every ML result layer.
+    // ML layers use ids like `ml-layer-<id>` for raster outputs but
+    // `ml-layer-<id>-circle/-fill/-line/-label` for vector/tile outputs —
+    // looking for the bare `ml-layer-<firstOutputId>` id only ever matched
+    // the raster case, so whenever the first output was vector-typed (e.g.
+    // the crown-count grid), beforeId silently resolved to undefined and
+    // new image layers got appended on TOP instead of underneath. Look up
+    // whatever ML layer id actually exists first, regardless of suffix.
+    const existingMlLayerIds = (map.current.getStyle()?.layers || [])
+      .map(l => l.id).filter(id => id.startsWith('ml-layer-'))
+    const beforeId = existingMlLayerIds[0]
     layers.forEach((layer, idx) => {
       const sourceId   = `source-${layer.id}`
       const layerId    = `layer-${layer.id}`
@@ -571,6 +946,8 @@ function MapPageInner() {
       if (layer.type === 'raster' && layer.cog_url) {
         if (!map.current!.getSource(sourceId)) {
           rasterSourceIds.current.add(sourceId)
+          const adjust = rasterAdjust[layer.id] || DEFAULT_RASTER_ADJUST
+          if (!isDefaultRasterAdjust(adjust)) applyRasterAdjust(layer.cog_url, adjust)
           map.current!.addSource(sourceId, { type: 'raster', url: `cog://${layer.cog_url}`, tileSize: 256 })
           map.current!.addLayer({ id: layerId, type: 'raster', source: sourceId,
             paint: { 'raster-opacity': layer.opacity }, layout: { visibility } }, beforeId)
@@ -596,7 +973,7 @@ function MapPageInner() {
         }
       }
     })
-  }, [layers, mapReady, mlOutputs])
+  }, [layers, mapReady, mlOutputs, rasterAdjust])
 
   // ?focus=<layer_id> — auto-zoom once to the layer the superadmin panel
   // linked to (only once, so panning afterward isn't fought).
@@ -629,10 +1006,88 @@ function MapPageInner() {
         }
       }
 
+      if (output.type === 'tiles' && output.tiles_url && output.output_type === 'points_tiles') {
+        // Individual detections, tiled server-side the same way as the
+        // grid — a flat dot per point, no count-based fill (points don't
+        // carry a `count` property) and no label layer.
+        const circleId = `${layerId}-circle`
+        if (!map.current!.getSource(sourceId)) {
+          // maxzoom 16 (fine for the grid — a few thousand cells for the
+          // whole image, never close to the per-tile cap) was too low here:
+          // a dense area's z16 tile can still be ~500m across and hold more
+          // than the 5000-row cap, and MapLibre never requests anything
+          // finer past a source's maxzoom — it just re-scales that same z16
+          // tile, so the missing points stayed missing no matter how far
+          // you zoomed in. 20 gets tiles down to ~30m, comfortably under
+          // the cap even in the densest areas we've measured.
+          // minzoom 16 on both the source (don't even fetch these tiles
+          // below it — one less thing competing for the DB connection pool
+          // at the low zoom where they're least useful) and the layer
+          // (don't render if some other source's tile is still cached from
+          // before this zoom threshold existed) — below it a wide tile is
+          // mostly overlapping dots anyway; the grid is what's legible
+          // there, same reasoning as its own count-label minzoom below.
+          map.current!.addSource(sourceId, { type: 'vector', tiles: [output.tiles_url], minzoom: 16, maxzoom: 20 })
+          map.current!.addLayer({ id: circleId, type: 'circle', source: sourceId, 'source-layer': 'layer',
+            minzoom: 16,
+            paint: {
+              'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 1.5, 16, 4.5],
+              'circle-color': '#F97316', 'circle-opacity': opacity,
+              'circle-stroke-width': 0.5, 'circle-stroke-color': '#fff', 'circle-stroke-opacity': opacity,
+            }, layout: { visibility } })
+        } else {
+          map.current!.setLayoutProperty(circleId, 'visibility', visibility)
+          map.current!.setPaintProperty(circleId, 'circle-opacity', opacity)
+          map.current!.setPaintProperty(circleId, 'circle-stroke-opacity', opacity)
+        }
+      } else if (output.type === 'tiles' && output.tiles_url) {
+        const fillId  = `${layerId}-fill`
+        const lineId  = `${layerId}-line`
+        const labelId = `${layerId}-label`
+        const gridColors = gridColorConfig(output.model_id)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const fillColor = [
+          'step', ['get', 'count'],
+          gridColors.colors[0],
+          gridColors.stops[0], gridColors.colors[1],
+          gridColors.stops[1], gridColors.colors[2],
+          gridColors.stops[2], gridColors.colors[3],
+          gridColors.stops[3], gridColors.colors[4],
+        ] as any
+        if (!map.current!.getSource(sourceId)) {
+          map.current!.addSource(sourceId, { type: 'vector', tiles: [output.tiles_url], minzoom: 0, maxzoom: 16 })
+          map.current!.addLayer({ id: fillId, type: 'fill', source: sourceId, 'source-layer': 'layer',
+            paint: { 'fill-color': fillColor, 'fill-opacity': opacity * 0.75 }, layout: { visibility } })
+          map.current!.addLayer({ id: lineId, type: 'line', source: sourceId, 'source-layer': 'layer',
+            paint: { 'line-color': '#78350F', 'line-width': 0.5, 'line-opacity': opacity * 0.4 }, layout: { visibility } })
+          // Cell counts only add value once cells are big enough to read —
+          // below that zoom they're just noise, so gate on minzoom.
+          map.current!.addLayer({ id: labelId, type: 'symbol', source: sourceId, 'source-layer': 'layer',
+            minzoom: 15,
+            layout: {
+              'text-field': ['to-string', ['get', 'count']],
+              'text-size': 11, 'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
+              visibility,
+            },
+            paint: { 'text-color': '#3D2A0A', 'text-halo-color': '#fff', 'text-halo-width': 1 },
+          })
+        } else {
+          for (const id of [fillId, lineId, labelId]) map.current!.setLayoutProperty(id, 'visibility', visibility)
+          map.current!.setPaintProperty(fillId, 'fill-opacity', opacity * 0.75)
+          map.current!.setPaintProperty(lineId, 'line-opacity', opacity * 0.4)
+        }
+        // No per-output fitBounds here — a job can register several
+        // outputs (e.g. this grid plus the raw-points geojson) sharing
+        // near-identical bboxes; fitting once per output as each one loads
+        // made the map visibly jump between them. One fit for the whole
+        // batch happens in a separate effect below.
+      }
+
       if (output.type === 'vector' && output.geojson_url) {
         const circleId = `${layerId}-circle`
         const fillId   = `${layerId}-fill`
         const lineId   = `${layerId}-line`
+        const labelId  = `${layerId}-dist-label`
         if (map.current!.getSource(sourceId)) {
           if (map.current!.getLayer(circleId)) {
             map.current!.setLayoutProperty(circleId, 'visibility', visibility)
@@ -646,6 +1101,9 @@ function MapPageInner() {
           if (map.current!.getLayer(lineId)) {
             map.current!.setLayoutProperty(lineId, 'visibility', visibility)
             map.current!.setPaintProperty(lineId, 'line-opacity', opacity)
+          }
+          if (map.current!.getLayer(labelId)) {
+            map.current!.setLayoutProperty(labelId, 'visibility', visibility)
           }
           return
         }
@@ -692,38 +1150,116 @@ function MapPageInner() {
             map.current.addSource(sourceId, { type: 'geojson', data: geojson })
             const color = VECTOR_COLORS[(idx + 10) % VECTOR_COLORS.length]
             const geomType = geojson.features?.[0]?.geometry?.type || ''
+            // Environment Segmentation / Vegetation Coverage & Gaps / Crop
+            // Row & Gap Analysis / Change Detection tag each patch with a
+            // 'class' property — color by class instead of one flat color
+            // per layer, and surface a legend in the Results panel so the
+            // colors are explained only where they actually apply.
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const presentClasses = Array.from(new Set(
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              (geojson.features || []).map((f: any) => f.properties?.class).filter((c: string) => c in ENV_CLASS_COLORS)
+            )) as string[]
+            const hasEnvClasses = presentClasses.length > 0
+            if (hasEnvClasses) {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const classStats: Record<string, { count: number; area_ha: number }> = {}
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              for (const f of (geojson.features || []) as any[]) {
+                const c = f.properties?.class
+                if (!(c in ENV_CLASS_COLORS)) continue
+                const stat = classStats[c] || { count: 0, area_ha: 0 }
+                stat.count += 1
+                stat.area_ha += Number(f.properties?.area_ha) || 0
+                classStats[c] = stat
+              }
+              setMlOutputs(prev => prev.map(o => o.id === output.id ? { ...o, classes: presentClasses, classStats } : o))
+            }
+            const fillColor = hasEnvClasses
+              ? ['match', ['get', 'class'],
+                  'vegetation', ENV_CLASS_COLORS.vegetation,
+                  'bare_soil', ENV_CLASS_COLORS.bare_soil,
+                  'water', ENV_CLASS_COLORS.water,
+                  'gap', ENV_CLASS_COLORS.gap,
+                  'loss', ENV_CLASS_COLORS.loss,
+                  'gain', ENV_CLASS_COLORS.gain,
+                  color]
+              : color
             if (geomType === 'Point' || geomType === 'MultiPoint') {
+              // Laboreo's "Transectas" layer tags each point with a `dist`
+              // property (row-spacing measurement, metres) — that's the
+              // whole point of the layer, so give it a distinctly visible
+              // style and a distance label instead of the generic muted dot.
+              const hasDistLabels = geojson.features?.[0]?.properties?.dist !== undefined
               map.current.addLayer({
                 id: circleId, type: 'circle', source: sourceId,
-                paint: {
+                paint: hasDistLabels ? {
+                  'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 3, 16, 8],
+                  'circle-color': '#F97316', 'circle-opacity': opacity,
+                  'circle-stroke-width': 1.5, 'circle-stroke-color': '#fff', 'circle-stroke-opacity': opacity,
+                } : {
                   'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 2, 16, 5],
                   'circle-color': color, 'circle-opacity': opacity,
                   'circle-stroke-width': 0.5, 'circle-stroke-color': '#fff', 'circle-stroke-opacity': opacity,
                 },
                 layout: { visibility },
               })
+              if (hasDistLabels) {
+                map.current.addLayer({
+                  id: labelId, type: 'symbol', source: sourceId,
+                  // Only worth reading once cells are far enough apart not
+                  // to overlap — maplibre's own collision detection
+                  // (text-allow-overlap: false, the default) already hides
+                  // any label that would collide with another, so labels
+                  // never render as a jumbled mess even before this zoom.
+                  minzoom: 15,
+                  layout: {
+                    'text-field': ['number-format', ['get', 'dist'], { 'max-fraction-digits': 2 }],
+                    'text-size': 11, 'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
+                    'text-offset': [0, 1.1], 'text-anchor': 'top',
+                    visibility,
+                  },
+                  paint: { 'text-color': '#7C2D12', 'text-halo-color': '#fff', 'text-halo-width': 1.3 },
+                })
+              }
             } else {
               map.current.addLayer({
                 id: fillId, type: 'fill', source: sourceId,
-                paint: { 'fill-color': color, 'fill-opacity': opacity * 0.35 },
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                paint: { 'fill-color': fillColor as any, 'fill-opacity': opacity * (hasEnvClasses ? 0.55 : 0.35) },
                 layout: { visibility },
               })
               map.current.addLayer({
                 id: lineId, type: 'line', source: sourceId,
-                paint: { 'line-color': color, 'line-width': 1.5, 'line-opacity': opacity },
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                paint: { 'line-color': (hasEnvClasses ? fillColor : color) as any, 'line-width': 1.5, 'line-opacity': opacity },
                 layout: { visibility },
               })
             }
-            if (output.bbox) {
-              map.current.fitBounds(
-                [[output.bbox[0], output.bbox[1]], [output.bbox[2], output.bbox[3]]],
-                { padding: 60, duration: 900, maxZoom: 18 }
-              )
-            }
+            // No per-output fitBounds — see the tiles branch above for why;
+            // one fit for the whole batch happens in a separate effect below.
           })
           .catch(err => console.error('GeoJSON load failed:', err))
       }
     })
+  }, [mlOutputs, mapReady])
+
+  // Fit the view once to the union of every ML output's bbox, the first
+  // time results are loaded — doing this per-output above caused the map
+  // to visibly jump between nearly-identical bboxes as each output's layer
+  // finished loading.
+  const mlInitialFitRef = useRef(false)
+  useEffect(() => {
+    if (!mapReady || !map.current || mlOutputs.length === 0 || mlInitialFitRef.current) return
+    const boxes = mlOutputs.filter(o => o.bbox).map(o => o.bbox as [number, number, number, number])
+    if (boxes.length === 0) return
+    mlInitialFitRef.current = true
+    const [minx, miny, maxx, maxy] = boxes.reduce(
+      ([aminx, aminy, amaxx, amaxy], [bminx, bminy, bmaxx, bmaxy]) =>
+        [Math.min(aminx, bminx), Math.min(aminy, bminy), Math.max(amaxx, bmaxx), Math.max(amaxy, bmaxy)],
+      boxes[0]
+    )
+    map.current.fitBounds([[minx, miny], [maxx, maxy]], { padding: 60, duration: 900, maxZoom: 18 })
   }, [mlOutputs, mapReady])
 
   function removeMLOutput(outputId: string) {
@@ -731,10 +1267,14 @@ function MapPageInner() {
     const filtered = stored.filter((e: { id: string }) => e.id !== outputId)
     sessionStorage.setItem('ml_outputs', JSON.stringify(filtered))
     setMlOutputs(filtered)
+    if (filtered.length === 0) {
+      sessionStorage.removeItem('ml_outputs_job_label')
+      setResultsJobLabel(null)
+    }
     if (map.current) {
       const sourceId = `ml-source-${outputId}`
       const layerId  = `ml-layer-${outputId}`
-      const toRemove = [`${layerId}-circle`, `${layerId}-fill`, `${layerId}-line`, layerId]
+      const toRemove = [`${layerId}-circle`, `${layerId}-fill`, `${layerId}-line`, `${layerId}-label`, `${layerId}-dist-label`, layerId]
       toRemove.forEach(id => { if (map.current!.getLayer(id)) map.current!.removeLayer(id) })
       if (map.current.getSource(sourceId)) map.current.removeSource(sourceId)
       rasterSourceIds.current.delete(sourceId)
@@ -784,32 +1324,42 @@ function MapPageInner() {
     const bm = BASEMAPS.find(b => b.id === id)
     if (!bm || !map.current) return
     map.current.setStyle(bm.style)
-    map.current.once('styledata', () => setLayers(prev => [...prev]))
+    // setStyle() replaces the whole style, including the glyphs URL set on
+    // 'load' — re-apply it once the new style is actually done loading
+    // (same "Style is not done loading" crash risk as the initial setup).
+    map.current.once('style.load', () => map.current!.setGlyphs('https://fonts.openmaptiles.org/{fontstack}/{range}.pbf'))
+    // Re-trigger both render effects so every layer is re-added on the new
+    // style — ML outputs (incl. a job's input image background) used to be
+    // dropped for good after a basemap switch, since only `layers` was bumped.
+    map.current.once('styledata', () => { setLayers(prev => [...prev]); setMlOutputs(prev => [...prev]) })
   }
 
   function toggleDrawMode() {
     if (!draw.current) return
     if (drawMode) { setTimeout(() => draw.current.changeMode('simple_select'), 0); setDrawMode(false) }
-    else { draw.current.deleteAll(); setAoi(null); setAoiSaved(false); draw.current.changeMode('draw_polygon'); setDrawMode(true) }
+    else { draw.current.deleteAll(); setAoi(null); setAoiSaved(false); setAoiError(null); draw.current.changeMode('draw_polygon'); setDrawMode(true) }
   }
 
-  function clearAoi() { draw.current?.deleteAll(); setAoi(null); setDrawMode(false); setAoiSaved(false) }
+  function clearAoi() { draw.current?.deleteAll(); setAoi(null); setDrawMode(false); setAoiSaved(false); setAoiError(null) }
   function copyAoi()  { if (aoi) navigator.clipboard.writeText(JSON.stringify(aoi.geometry, null, 2)) }
 
   async function saveAoiAsVector() {
-    if (!aoi || !user || !aoiName.trim()) return
+    if (!aoi || !user || !aoiName.trim() || aoi.selfIntersecting) return
     setSavingAoi(true)
+    setAoiError(null)
     try {
       const res = await fetch(`${API}/vectors/from-aoi`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clerk_id: user.id, name: aoiName.trim(), geojson: aoi.geometry }),
       })
-      if (!res.ok) throw new Error('Failed to save')
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       setAoiSaved(true)
       await fetchLayers()
-    } catch (e) { console.error('Save AOI failed', e) }
-    finally { setSavingAoi(false) }
+    } catch (e) {
+      console.error('Save AOI failed', e)
+      setAoiError('Could not save — check your connection and try again.')
+    } finally { setSavingAoi(false) }
   }
 
   const imageLayers  = layers.filter(l => l.type === 'raster')
@@ -834,8 +1384,8 @@ function MapPageInner() {
           style={{ background: P.header, borderBottom: `1px solid ${P.border}` }}>
           <div className="flex items-center gap-2.5">
             <div className="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0"
-              style={{ background: '#D6EEED', border: `1px solid ${P.activeBdr}` }}>
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-[#3D7A72]">
+              style={{ background: '#C9DCC3', border: `1px solid ${P.activeBdr}` }}>
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-[#4B6355]">
                 <path fillRule="evenodd" d="M8.157 2.176a1.5 1.5 0 0 0-1.147 0l-4.084 1.69A1.5 1.5 0 0 0 2 5.25v10.877a1.5 1.5 0 0 0 2.074 1.386l3.51-1.452 4.26 1.762a1.5 1.5 0 0 0 1.146 0l4.083-1.69A1.5 1.5 0 0 0 18 14.75V3.872a1.5 1.5 0 0 0-2.073-1.386l-3.51 1.452-4.26-1.762ZM7.5 5v11.25L5 17.5V5.75l2.5-1.034V5Zm2.5 11.25V5L12.5 3.75v11.25L10 16.25Zm2.5.5v-11.5l2.5-1.034V14.25l-2.5 1.034v-.5.466Z" clipRule="evenodd"/>
               </svg>
             </div>
@@ -852,12 +1402,18 @@ function MapPageInner() {
         <div className="flex-1 overflow-y-auto" suppressHydrationWarning>
           {clientReady && layersLoading ? (
             <div className="flex flex-col items-center justify-center gap-3 py-16">
-              <div className="w-5 h-5 border-2 animate-spin" style={{ borderRadius: 99, borderColor: P.borderMd, borderTopColor: '#3D7A72' }} />
+              <div className="w-5 h-5 border-2 animate-spin" style={{ borderRadius: 99, borderColor: P.borderMd, borderTopColor: '#4B6355' }} />
               <span className="text-[10px] tracking-widest uppercase" style={{ color: P.textLow }}>Loading layers</span>
             </div>
           ) : (
             <>
               {/* ML Results */}
+              {mlOutputs.length > 0 && resultsJobLabel && (
+                <div className="px-4 pt-3 pb-1">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide" style={{ color: P.textLow }}>Viewing results for</p>
+                  <p className="text-xs font-medium truncate" style={{ color: P.text }} title={resultsJobLabel}>{resultsJobLabel}</p>
+                </div>
+              )}
               {mlOutputs.length > 0 && (
                 <Accordion
                   title="Results"
@@ -871,7 +1427,8 @@ function MapPageInner() {
                       const hasBbox = !!(output.bbox || output.image_id)
                       const asLayer: Layer = {
                         id: output.id, name: output.name,
-                        type: output.type === 'vector' ? 'vector' : 'raster',
+                        type: output.type === 'vector' ? 'vector' : output.type === 'tiles' ? 'tiles' : 'raster',
+                        output_type: output.output_type,
                         epsg: output.epsg ? String(output.epsg) : null,
                         visible: output.visible !== false,
                         opacity: output.opacity ?? 0.85,
@@ -884,6 +1441,11 @@ function MapPageInner() {
                           onToggle={() => toggleMLOutput(output.id)}
                           onZoomTo={() => zoomToMLOutput(output)}
                           onOpacityChange={setMLOpacity}
+                          legendClasses={output.classes}
+                          legendStats={output.classStats}
+                          downloadUrl={output.download_url}
+                          downloadName={output.name}
+                          gridModelId={output.model_id}
                         />
                       )
                     })}
@@ -906,7 +1468,10 @@ function MapPageInner() {
                     {imageLayers.map(layer => (
                       <LayerRow key={layer.id} layer={layer}
                         onToggle={() => toggleLayer(layer.id)}
-                        onZoomTo={zoomToLayer} onOpacityChange={setOpacity} />
+                        onZoomTo={zoomToLayer} onOpacityChange={setOpacity}
+                        rasterAdjust={rasterAdjust[layer.id]}
+                        onRasterAdjustChange={setRasterAdjust}
+                        numBands={layer.num_bands} />
                     ))}
                   </div>
                 )}
@@ -948,9 +1513,18 @@ function MapPageInner() {
                     <div className="space-y-2">
                       <div className="flex items-center justify-between py-1.5 px-2.5"
                         style={{ background: 'rgba(61,122,114,0.15)', border: '1px solid rgba(61,122,114,0.25)', borderRadius: 10 }}>
-                        <span className="text-xs font-medium text-[#3D7A72]">Polygon drawn</span>
-                        <span className="text-xs font-mono" style={{ color: P.textMid }}>{aoi.area_km2} km²</span>
+                        <span className="text-xs font-medium text-[#4B6355]">Polygon drawn</span>
+                        <span className="text-xs font-mono" style={{ color: P.textMid }}>{aoi.area_ha.toLocaleString()} ha</span>
                       </div>
+                      {aoi.selfIntersecting && (
+                        <div className="flex items-start gap-1.5 px-2.5 py-2"
+                          style={{ background: 'rgba(245,158,11,0.10)', border: '1px solid rgba(245,158,11,0.25)', borderRadius: 10 }}>
+                          <svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 20 20" fill="#F59E0B" className="flex-shrink-0 mt-0.5">
+                            <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495ZM10 5a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 10 5Zm0 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clipRule="evenodd"/>
+                          </svg>
+                          <span className="text-xs" style={{ color: '#B45309' }}>This shape crosses itself — drag a vertex to fix it, or clear and redraw. Can&apos;t save until then.</span>
+                        </div>
+                      )}
                       {!aoiSaved ? (
                         <div className="space-y-1.5">
                           <input
@@ -958,21 +1532,32 @@ function MapPageInner() {
                             placeholder="Name this area..."
                             value={aoiName}
                             onChange={e => setAoiName(e.target.value)}
-                            onKeyDown={e => e.key === 'Enter' && aoiName.trim() && saveAoiAsVector()}
+                            onKeyDown={e => e.key === 'Enter' && aoiName.trim() && !aoi.selfIntersecting && saveAoiAsVector()}
                             className="w-full text-xs px-2.5 py-1.5 focus:outline-none transition-colors"
                             style={{ background: 'white', border: `1px solid ${P.borderMd}`, borderRadius: 7, color: P.text }}
                           />
                           <button
                             onClick={saveAoiAsVector}
-                            disabled={!aoiName.trim() || savingAoi}
-                            className="w-full text-xs py-1.5 text-[#6AA8A0] transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
-                            style={{ background: 'rgba(61,122,114,0.30)', border: '1px solid rgba(61,122,114,0.40)', borderRadius: 10 }}>
+                            disabled={!aoiName.trim() || savingAoi || aoi.selfIntersecting}
+                            // Solid fill + white text, matching every other
+                            // primary action button in the app — the
+                            // previous 30%-opacity fill with low-emphasis
+                            // text color read as disabled even when it
+                            // wasn't.
+                            className="w-full text-xs py-1.5 text-white font-medium bg-[#4B6355] hover:bg-[#405448] transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#4B6355] flex items-center justify-center gap-1.5"
+                            style={{ borderRadius: 10 }}>
                             {savingAoi ? (
                               <><svg className="animate-spin" xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>Saving...</>
                             ) : (
                               <><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>Save to Vectors</>
                             )}
                           </button>
+                          {aoiError && (
+                            <p className="text-xs flex items-center gap-1.5" style={{ color: '#EF4444' }}>
+                              <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 20 20" fill="currentColor" className="flex-shrink-0"><path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495ZM10 5a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 10 5Zm0 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clipRule="evenodd"/></svg>
+                              {aoiError}
+                            </p>
+                          )}
                         </div>
                       ) : (
                         <div className="flex items-center gap-1.5 px-2.5 py-1.5"
@@ -983,7 +1568,7 @@ function MapPageInner() {
                       )}
                       <div className="flex gap-1.5">
                         <button onClick={copyAoi}
-                          className="flex-1 text-xs py-1.5 transition-colors hover:bg-[#D6EEED]"
+                          className="flex-1 text-xs py-1.5 transition-colors hover:bg-[#C9DCC3]"
                           style={{ color: P.textMid, background: P.bgHover, border: `1px solid ${P.borderMd}`, borderRadius: 10 }}>
                           Copy JSON
                         </button>
@@ -1000,7 +1585,7 @@ function MapPageInner() {
                             window.location.href = '/dashboard/models'
                           }
                         }}
-                        className="w-full text-xs py-1.5 text-[#6AA8A0] transition-colors flex items-center justify-center gap-1.5 font-medium"
+                        className="w-full text-xs py-1.5 text-[#8FAE96] transition-colors flex items-center justify-center gap-1.5 font-medium"
                         style={{ background: 'rgba(106,168,160,0.12)', border: '1px solid rgba(106,168,160,0.25)', borderRadius: 10 }}>
                         <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 20 20" fill="currentColor">
                           <path d="M6.3 2.84A1.5 1.5 0 0 0 4 4.11v11.78a1.5 1.5 0 0 0 2.3 1.27l9.344-5.891a1.5 1.5 0 0 0 0-2.538L6.3 2.841Z"/>
@@ -1015,7 +1600,7 @@ function MapPageInner() {
                         borderRadius: 10,
                         background: drawMode ? 'rgba(61,122,114,0.25)' : P.bgHover,
                         border: drawMode ? '1px solid rgba(61,122,114,0.40)' : `1px solid ${P.borderMd}`,
-                        color: drawMode ? '#3D7A72' : P.textMid,
+                        color: drawMode ? '#4B6355' : P.textMid,
                       }}>
                       {drawMode ? (
                         <><svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>Cancel drawing</>
@@ -1038,7 +1623,7 @@ function MapPageInner() {
               Error — Retry
             </button>
           ) : (
-            <button onClick={() => fetchLayers()} className="text-xs transition-colors flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-[#D6EEED]" style={{ color: P.textLow }}>
+            <button onClick={() => fetchLayers()} className="text-xs transition-colors flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-[#C9DCC3]" style={{ color: P.textLow }}>
               <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               Refresh layers
             </button>
@@ -1054,15 +1639,21 @@ function MapPageInner() {
         {!mapReady && (
           <div className="absolute inset-0 flex items-center justify-center" style={{ background: '#111827' }}>
             <div className="flex flex-col items-center gap-4">
-              <div className="w-8 h-8 border-2 animate-spin" style={{ borderRadius: 99, borderColor: '#374151', borderTopColor: '#6AA8A0' }} />
+              <div className="w-8 h-8 border-2 animate-spin" style={{ borderRadius: 99, borderColor: '#374151', borderTopColor: '#8FAE96' }} />
               <p className="text-xs text-white/30 tracking-widest uppercase">Loading map</p>
             </div>
           </div>
         )}
 
+        {/* Modo anotación online (?annotate=<job_id>) */}
+        {annotateParam && mapReady && map.current && user && (
+          <AnnotationMode map={map.current} api={API} clerkId={user.id} jobId={annotateParam}
+            initialCell={cellParam} onExit={() => { window.location.href = '/dashboard/annotation' }} />
+        )}
+
         {/* Superadmin viewing another user's data via ?viewAs= */}
         {viewAsParam && viewingAsAdmin && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-[#3D7A72] text-white text-xs px-3 py-1.5 rounded-full shadow-lg z-10">
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-[#4B6355] text-white text-xs px-3 py-1.5 rounded-full shadow-lg z-10">
             Viewing as {viewAsParam} (superadmin)
           </div>
         )}
@@ -1070,7 +1661,7 @@ function MapPageInner() {
         {/* Raster tiles still streaming in — non-blocking, just so it doesn't look frozen */}
         {mapReady && loadingRasterSources.size > 0 && (
           <div className="absolute bottom-4 left-4 flex items-center gap-2 bg-black/70 backdrop-blur-sm text-white text-xs px-3 py-2 rounded-full shadow-lg pointer-events-none">
-            <div className="w-3 h-3 border-2 animate-spin flex-shrink-0" style={{ borderRadius: 99, borderColor: 'rgba(255,255,255,0.25)', borderTopColor: '#6AA8A0' }} />
+            <div className="w-3 h-3 border-2 animate-spin flex-shrink-0" style={{ borderRadius: 99, borderColor: 'rgba(255,255,255,0.25)', borderTopColor: '#8FAE96' }} />
             Loading imagery...
           </div>
         )}
@@ -1079,13 +1670,14 @@ function MapPageInner() {
         {drawMode && (
           <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 backdrop-blur-sm text-white/80 shadow-xl px-5 py-2.5 flex items-center gap-2"
             style={{ background: 'rgba(17,24,39,0.90)', border: '1px solid rgba(61,122,114,0.40)', borderRadius: 99 }}>
-            <div className="w-1.5 h-1.5 bg-[#6AA8A0] animate-pulse" style={{ borderRadius: 99 }} />
-            <p className="text-xs font-medium">Click to place points · Double-click to finish</p>
+            <div className="w-1.5 h-1.5 bg-[#8FAE96] animate-pulse" style={{ borderRadius: 99 }} />
+            <p className="text-xs font-medium">Click to place points · Double-click to finish · Backspace to undo a point · Esc to cancel</p>
           </div>
         )}
 
         {/* ── Feature properties panel ── */}
-        {featurePanel && (
+        {/* En modo anotación, el click es para las celdas, no para inspeccionar features */}
+        {featurePanel && !annotateParam && (
           <div className="absolute top-0 right-0 bottom-0 z-20 flex flex-col shadow-2xl"
             style={{ width: 280, background: P.bg, borderLeft: `1px solid ${P.border}` }}>
             <div className="flex items-center justify-between px-4 py-3 flex-shrink-0"
@@ -1095,26 +1687,34 @@ function MapPageInner() {
                 <p className="text-xs font-semibold truncate mt-0.5" style={{ color: P.text }}>{featurePanel.layerName}</p>
               </div>
               <button onClick={() => setFeaturePanel(null)}
-                className="flex-shrink-0 w-6 h-6 flex items-center justify-center transition-colors hover:bg-[#D6EEED] ml-2"
+                className="flex-shrink-0 w-6 h-6 flex items-center justify-center transition-colors hover:bg-[#C9DCC3] ml-2"
                 style={{ borderRadius: 6, color: P.textLow }}>
                 <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
               </button>
             </div>
             <div className="flex-1 overflow-y-auto">
-              {Object.keys(featurePanel.props).length === 0 ? (
-                <p className="px-4 py-6 text-xs text-center" style={{ color: P.textLow }}>No properties</p>
-              ) : (
-                <table className="w-full text-xs border-collapse">
-                  <tbody>
-                    {Object.entries(featurePanel.props).map(([k, v]) => (
-                      <tr key={k} style={{ borderBottom: `1px solid ${P.border}` }}>
-                        <td className="px-3 py-2 font-medium align-top" style={{ color: P.textMid, width: '40%', wordBreak: 'break-word' }}>{k}</td>
-                        <td className="px-3 py-2 font-mono align-top" style={{ color: P.text, wordBreak: 'break-all' }}>{String(v ?? '—')}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+              {(() => {
+                // The raw `geometry` column rides along as just another MVT
+                // property (the tile query selects it via `*` alongside the
+                // real attributes) — it's the source geometry as WKB/EWKB
+                // text, never useful to a human reading the panel, and can
+                // be huge for complex polygons. Drop it everywhere.
+                const visibleProps = Object.entries(featurePanel.props).filter(([k]) => k.toLowerCase() !== 'geometry')
+                return visibleProps.length === 0 ? (
+                  <p className="px-4 py-6 text-xs text-center" style={{ color: P.textLow }}>No properties</p>
+                ) : (
+                  <table className="w-full text-xs border-collapse">
+                    <tbody>
+                      {visibleProps.map(([k, v]) => (
+                        <tr key={k} style={{ borderBottom: `1px solid ${P.border}` }}>
+                          <td className="px-3 py-2 font-medium align-top" style={{ color: P.textMid, width: '40%', wordBreak: 'break-word' }}>{k}</td>
+                          <td className="px-3 py-2 font-mono align-top" style={{ color: P.text, wordBreak: 'break-all' }}>{String(v ?? '—')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )
+              })()}
             </div>
           </div>
         )}

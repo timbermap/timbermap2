@@ -1,0 +1,33 @@
+{
+  "model_id": "29b299bd-ca53-4f01-87cc-20946b5cbf17",
+  "name": "Conteo Rebrote 12 Meses MdP",
+  "slug": "conteo-rebrote-12-meses-mdp",
+  "pipeline_type": "blob_detection",
+  "runner": "workers/ml/runners/blob_detection.py",
+  "gcs_weights_prefix": "models/29b299bd-ca53-4f01-87cc-20946b5cbf17/",
+  "is_free": false,
+  "is_public": false,
+  "required_gsd_cm": 10,
+  "min_bands": 3,
+  "image_type_note": "RGB aerial or satellite orthomosaic",
+  "output_types": [
+    "geojson",
+    "shapefile",
+    "vector_tiles"
+  ],
+  "note": "Weights uploaded and live (weights.h5 + means.npy + stds.npy artifacts confirmed in DB), tuned for young regrowth shoots rather than mature canopy. Not yet test-run against a real image end-to-end — do that before treating it as production-verified.",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter)",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "01_MdP_RGB/4_training_model/model_mdp_rebrote.h5",
+    "means": "01_MdP_RGB/3_train_array/normdata_meanarray_mdp_rebrote.npy",
+    "stds": "01_MdP_RGB/3_train_array/normdata_stdarray_mdp_rebrote.npy"
+  },
+  "trained_at": "2026-10-06 19:44",
+  "weights_md5": {
+    "weights": "ca88d96eb519588e5c9112cb2518e5fd",
+    "means": "ba2624fd3314df23f7eca6f216cf2d7c",
+    "stds": "3d0d78bf18528f4760288929006de539"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
+}

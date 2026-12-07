@@ -1,0 +1,33 @@
+{
+  "model_id": "f6f1a85e-aae0-48a3-b281-1f0124e381b9",
+  "name": "Conteo 12 Meses UPM",
+  "slug": "conteo-12-meses-upm",
+  "pipeline_type": "blob_detection",
+  "runner": "workers/ml/runners/blob_detection.py",
+  "gcs_weights_prefix": "models/f6f1a85e-aae0-48a3-b281-1f0124e381b9/",
+  "is_free": false,
+  "is_public": false,
+  "required_gsd_cm": 10,
+  "min_bands": 3,
+  "image_type_note": "RGB aerial or satellite orthomosaic",
+  "output_types": [
+    "geojson",
+    "shapefile",
+    "vector_tiles"
+  ],
+  "note": "Weights uploaded and live (weights.h5 + means.npy + stds.npy artifacts confirmed in DB). Not yet test-run against a real image end-to-end — do that before treating it as production-verified.",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter)",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "01_MdP_RGB/4_training_model/model_upm.h5",
+    "means": "01_MdP_RGB/3_train_array/normdata_meanarray_upm.npy",
+    "stds": "01_MdP_RGB/3_train_array/normdata_stdarray_upm.npy"
+  },
+  "trained_at": "2026-07-14 17:20",
+  "weights_md5": {
+    "weights": "90cfc6e819e6e0c1dce456027b957afe",
+    "means": "96ca09b25d8e12f38ebbbbf6d254941a",
+    "stds": "d967b79ba0df02d6d5fa9da947dd009c"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
+}

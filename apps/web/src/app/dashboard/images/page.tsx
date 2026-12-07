@@ -10,7 +10,7 @@ import Spinner from '@/components/Spinner'
 // multi-minute upload end in a server-side failure.
 const MAX_ESTIMATED_DISK_GB = 28
 
-async function checkRasterCapacity(file: File): Promise<{ ok: boolean; message?: string }> {
+async function checkRasterCapacity(file: File): Promise<{ ok: boolean; needsConfirm?: boolean; message?: string }> {
   if (!/\.tiff?$/i.test(file.name)) return { ok: true }
   try {
     const tiff  = await fromBlob(file)
@@ -23,12 +23,16 @@ async function checkRasterCapacity(file: File): Promise<{ ok: boolean; message?:
     const uncompressedGB  = (width * height * bands * bytesPerSample) / 1e9
     const estimatedDiskGB = uncompressedGB * 1.5
     if (estimatedDiskGB > MAX_ESTIMATED_DISK_GB) {
+      // Not a hard rejection anymore — the pipeline can auto-downsample the
+      // map-preview COG (never the original upload) once the client
+      // confirms. Ask before spending minutes on the upload, not after.
       return {
-        ok: false,
-        message: `Demasiado grande para procesar: ${uncompressedGB.toFixed(1)}GB sin comprimir `
-          + `(${width}×${height}px, ${bands} banda${bands === 1 ? '' : 's'}). `
-          + `Máximo soportado: ~${(MAX_ESTIMATED_DISK_GB / 1.5).toFixed(0)}GB sin comprimir. `
-          + `Reducí la resolución o el área antes de subir.`,
+        ok: true,
+        needsConfirm: true,
+        message: `Esta imagen es muy grande para generar la vista de mapa a resolución completa `
+          + `(${uncompressedGB.toFixed(1)}GB sin comprimir, ${width}×${height}px, ${bands} banda${bands === 1 ? '' : 's'}). `
+          + `La vamos a subir igual y generar la vista a menor resolución — el archivo original se guarda intacto, `
+          + `sin ninguna pérdida, para cualquier procesamiento futuro. ¿Continuar?`,
       }
     }
     return { ok: true }
@@ -45,12 +49,26 @@ type ImageFile = {
   status: string; created_at: string
   bbox_minx: number | null; bbox_miny: number | null
   bbox_maxx: number | null; bbox_maxy: number | null
+  error_message?: string | null
 }
 type Job = { id: string; type: string; status: string; input_ref: Record<string, unknown> | null; input_image_id?: string | null; input_vector_id?: string | null }
-type UploadItem = { uid: string; file: File; progress: number; status: 'waiting'|'uploading'|'done'|'error'; message: string }
+type UploadItem = { uid: string; file: File; progress: number; status: 'waiting'|'uploading'|'done'|'error'; message: string; needsDownsample?: boolean }
 type TransformForm = { new_epsg: string; new_resolution_x: string; new_resolution_y: string }
 type SortKey = 'filename' | 'created_at' | 'area_ha' | 'filesize' | 'status'
 type SortDir = 'asc' | 'desc'
+
+// FastAPI's error body is either {detail: "message"} (HTTPException) or
+// {detail: [{msg: "...", loc: [...]}]} (a Pydantic validation error) — the
+// latter passed straight into `new Error()` used to render as a useless
+// "[object Object]" once stringified.
+function extractErrorMessage(err: unknown): string {
+  const detail = (err as { detail?: unknown } | null)?.detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map(d => (d && typeof d === 'object' && 'msg' in d) ? String((d as { msg: unknown }).msg) : String(d)).join(', ')
+  }
+  return 'Failed to get upload URL'
+}
 
 const PAGE_SIZE = 15
 
@@ -72,9 +90,23 @@ const SortIcon = ({ dir }: { dir?: SortDir }) => (
 export default function ImagesPage() {
   const { user, isLoaded } = useUser()
   const [uploads, setUploads]     = useState<UploadItem[]>([])
+  const uploadingRef = useRef(false)
+  useEffect(() => {
+    uploadingRef.current = uploads.some(u => u.status === 'waiting' || u.status === 'uploading')
+  }, [uploads])
+  useEffect(() => {
+    function handleBeforeUnload(e: BeforeUnloadEvent) {
+      if (!uploadingRef.current) return
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [])
   const [images, setImages]       = useState<ImageFile[]>([])
   const [activeImageIds, setActiveImageIds] = useState<Set<string>>(new Set())
   const [activeJobMap, setActiveJobMap]     = useState<Record<string, string>>({})
+  const [activeJobTypeMap, setActiveJobTypeMap] = useState<Record<string, string>>({})
   const [cancellingImg, setCancellingImg]   = useState<string | null>(null)
 
   async function handleCancelImageJob(imageId: string) {
@@ -116,14 +148,6 @@ export default function ImagesPage() {
 
   const [accountInfo, setAccountInfo] = useState<{ account_plan: string; storage_bytes: number; storage_limit_gb: number | null } | null>(null)
 
-  useEffect(() => {
-    if (!isLoaded || !user) return
-    fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } })
-      .then(r => r.ok ? r.json() : null)
-      .then(setAccountInfo)
-      .catch(() => {})
-  }, [isLoaded, user, API])
-
   const planTier = accountInfo?.account_plan || 'basic'
   const planStorageLimitGb = accountInfo?.storage_limit_gb ?? null
   const planStorageUsedGb  = accountInfo ? accountInfo.storage_bytes / 1e9 : null
@@ -131,12 +155,18 @@ export default function ImagesPage() {
   const fetchData = useCallback(async () => {
     if (!isLoaded || !user) { setLoading(false); return }
     try {
-      const [imgRes, jobsRes] = await Promise.all([
+      const [imgRes, jobsRes, accountRes] = await Promise.all([
         fetch(`${API}/images/${user.id}`).catch(() => null),
         fetch(`${API}/jobs/${user.id}`).catch(() => null),
+        fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } }).catch(() => null),
       ])
       const imgData  = imgRes?.ok  ? await imgRes.json().catch(() => ({}))  : {}
       const jobsData = jobsRes?.ok ? await jobsRes.json().catch(() => ({})) : {}
+      // Storage usage is account-wide (shared across teammates), so it
+      // needs to stay in step with the same poll/refresh cycle as the
+      // image list — not just fetched once on mount, or a teammate's
+      // upload never moves this account's own usage bar.
+      if (accountRes?.ok) setAccountInfo(await accountRes.json().catch(() => null))
       const imgs: ImageFile[] = imgData.images || []
       const changed = new Set<string>()
       imgs.forEach(img => {
@@ -152,14 +182,16 @@ export default function ImagesPage() {
       }
       const active = new Set<string>()
       const jobMap: Record<string, string> = {}
+      const jobTypeMap: Record<string, string> = {}
       for (const job of (jobsData.jobs || []) as Job[]) {
         if (job.status === 'queued' || job.status === 'running') {
           const iid = (job.input_ref?.image_id as string | undefined) || job.input_image_id || undefined
-          if (iid) { active.add(iid); jobMap[iid] = job.id }
+          if (iid) { active.add(iid); jobMap[iid] = job.id; jobTypeMap[iid] = job.type }
         }
       }
       setActiveImageIds(active)
       setActiveJobMap(jobMap)
+      setActiveJobTypeMap(jobTypeMap)
     } catch (e) { console.error(e) }
     finally { setLoading(false) }
   }, [user, isLoaded, API])
@@ -202,11 +234,16 @@ export default function ImagesPage() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           filename: item.file.name, content_type: item.file.type || 'image/tiff',
-          clerk_id: user.id, email: user.emailAddresses[0]?.emailAddress,
+          clerk_id: user.id,
+          email: user.primaryEmailAddress?.emailAddress || user.emailAddresses[0]?.emailAddress || undefined,
           username: user.username || user.firstName || user.id,
           file_type: 'raster', filesize: item.file.size,
         }),
       })
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}))
+        throw new Error(extractErrorMessage(err))
+      }
       const { url, gcs_path, file_id } = await r.json()
       upd({ message: 'Uploading...' })
 
@@ -222,16 +259,38 @@ export default function ImagesPage() {
         xhr.send(item.file)
       })
 
+      let targetResolutionM: number | undefined
+      if (item.needsDownsample) {
+        upd({ message: 'Calculando resolución...' })
+        try {
+          const sr = await fetch(`${API}/upload/check-size`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ gcs_path }),
+          })
+          if (sr.ok) {
+            const sizeInfo = await sr.json()
+            targetResolutionM = sizeInfo.target_resolution_m ?? undefined
+          }
+        } catch {
+          // Best-effort — if this fails, /upload/confirm proceeds without a
+          // target resolution and the ingest pipeline's own pre-flight
+          // check (ingest_job.py) is the fallback safety net.
+        }
+      }
+
       upd({ progress: 100, message: 'Confirming...' })
       await fetch(`${API}/upload/confirm`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clerk_id: user.id, filename: item.file.name, gcs_path, filesize: item.file.size, file_type: 'raster', file_id }),
+        body: JSON.stringify({
+          clerk_id: user.id, filename: item.file.name, gcs_path, filesize: item.file.size,
+          file_type: 'raster', file_id, target_resolution_m: targetResolutionM,
+        }),
       })
       upd({ status: 'done', progress: 100, message: 'Done' })
       await fetchData()
       setTimeout(() => setUploads(prev => prev.filter(u => u.uid !== item.uid)), 2000)
     } catch (err) {
-      upd({ status: 'error', message: 'Failed: ' + String(err) })
+      upd({ status: 'error', message: 'Failed: ' + (err instanceof Error ? err.message : String(err)) })
       setTimeout(() => dismissUpload(item.uid), ERROR_AUTO_DISMISS_MS)
     }
   }
@@ -245,12 +304,21 @@ export default function ImagesPage() {
     }))
     setUploads(prev => [...prev, ...items])
 
-    // Reject oversized rasters before spending minutes uploading them —
-    // same capacity formula the ingest pipeline enforces server-side.
+    // Flag oversized rasters before spending minutes uploading them — same
+    // capacity formula the ingest pipeline enforces server-side. Confirmed
+    // ones get marked for auto-downsample (resolved to an exact target
+    // resolution server-side, after upload — see uploadSingle).
     const queue: UploadItem[] = []
     for (const item of items) {
       const check = await checkRasterCapacity(item.file)
-      if (!check.ok) {
+      if (check.needsConfirm) {
+        if (!window.confirm(check.message!)) {
+          setUploads(prev => prev.map(u => u.uid === item.uid ? { ...u, status: 'error', message: 'Cancelado por tamaño' } : u))
+          setTimeout(() => dismissUpload(item.uid), ERROR_AUTO_DISMISS_MS)
+          continue
+        }
+        item.needsDownsample = true
+      } else if (!check.ok) {
         setUploads(prev => prev.map(u => u.uid === item.uid ? { ...u, status: 'error', message: check.message! } : u))
         setTimeout(() => dismissUpload(item.uid), ERROR_AUTO_DISMISS_MS)
         continue
@@ -384,10 +452,10 @@ export default function ImagesPage() {
 
   const statusBadge: Record<string, string> = {
     uploaded: 'bg-blue-50 text-blue-600', processing: 'bg-amber-50 text-amber-600',
-    ready: 'bg-[#EEF7F6] text-[#3D7A72]', failed: 'bg-red-50 text-red-500',
+    ready: 'bg-[#F4F6F1] text-[#4B6355]', failed: 'bg-red-50 text-red-500',
   }
   const progressColor: Record<string, string> = {
-    waiting: 'bg-gray-200', uploading: 'bg-[#3D7A72]', done: 'bg-[#6AA8A0]', error: 'bg-red-400',
+    waiting: 'bg-gray-200', uploading: 'bg-[#4B6355]', done: 'bg-[#8FAE96]', error: 'bg-red-400',
   }
 
   const sorted = [...images].sort((a, b) => {
@@ -468,12 +536,12 @@ export default function ImagesPage() {
 
       <div className="mb-6 flex items-start justify-between">
         <div>
-          <p className="text-xs font-medium tracking-widest uppercase text-[#6AA8A0] mb-1">Catalog</p>
+          <p className="text-xs font-medium tracking-widest uppercase text-[#8FAE96] mb-1">Catalog</p>
           <h1 className="text-2xl font-semibold text-[#1C1C1C]">Images</h1>
           <p className="text-gray-400 mt-1 text-sm">Upload and manage your raster files</p>
         </div>
         <button onClick={() => fileRef.current?.click()}
-          className="inline-flex items-center gap-2 bg-[#3D7A72] text-white px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-[#2A5750] transition-colors shadow-sm">
+          className="inline-flex items-center gap-2 bg-[#4B6355] text-white px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-[#405448] transition-colors shadow-sm">
           <UploadIcon />Upload images
         </button>
         <input ref={fileRef} type="file" accept=".tif,.tiff,.geotiff" multiple className="hidden" onChange={handleFiles} />
@@ -489,7 +557,7 @@ export default function ImagesPage() {
           {planStorageLimitGb !== null && planStorageUsedGb !== null && (
             <>
               <div className="w-28 h-1.5 rounded-full bg-gray-100 overflow-hidden flex-shrink-0">
-                <div className={`h-full rounded-full ${planStorageUsedGb / planStorageLimitGb > 0.9 ? 'bg-red-400' : 'bg-[#6AA8A0]'}`}
+                <div className={`h-full rounded-full ${planStorageUsedGb / planStorageLimitGb > 0.9 ? 'bg-red-400' : 'bg-[#8FAE96]'}`}
                   style={{ width: `${Math.min(100, (planStorageUsedGb / planStorageLimitGb) * 100)}%` }} />
               </div>
               <span className="font-medium text-gray-500 flex-shrink-0">
@@ -506,12 +574,12 @@ export default function ImagesPage() {
       {/* Upload progress — one row per file */}
       {uploads.length > 0 && (
         <div className="mb-5 bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-          <div className="px-5 py-2.5 border-b border-gray-50 bg-[#EEF7F6] flex items-center gap-2">
-            <svg className="animate-spin w-3 h-3 text-[#6AA8A0]" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+          <div className="px-5 py-2.5 border-b border-gray-50 bg-[#F4F6F1] flex items-center gap-2">
+            <svg className="animate-spin w-3 h-3 text-[#8FAE96]" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
               <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/>
               <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/>
             </svg>
-            <p className="text-xs font-semibold tracking-widest uppercase text-[#6AA8A0]">
+            <p className="text-xs font-semibold tracking-widest uppercase text-[#8FAE96]">
               Uploading {uploads.filter(u => u.status !== 'done' && u.status !== 'error').length} of {uploads.length} file{uploads.length > 1 ? 's' : ''}
             </p>
           </div>
@@ -520,7 +588,7 @@ export default function ImagesPage() {
               {/* Filename + status badge */}
               <div className="flex items-center gap-3 mb-2">
                 {u.status === 'done' ? (
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-[#3D7A72] flex-shrink-0">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 text-[#4B6355] flex-shrink-0">
                     <path fillRule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm3.857-9.809a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5Z" clipRule="evenodd"/>
                   </svg>
                 ) : u.status === 'error' ? (
@@ -530,14 +598,14 @@ export default function ImagesPage() {
                 ) : u.status === 'waiting' ? (
                   <div className="w-4 h-4 rounded-full border-2 border-gray-200 flex-shrink-0" />
                 ) : (
-                  <svg className="animate-spin w-4 h-4 text-[#6AA8A0] flex-shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                  <svg className="animate-spin w-4 h-4 text-[#8FAE96] flex-shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                     <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/>
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/>
                   </svg>
                 )}
                 <span className="text-sm text-gray-700 font-medium truncate flex-1">{u.file.name}</span>
                 <span className={`text-xs font-medium flex-shrink-0 ${
-                  u.status === 'done' ? 'text-[#3D7A72]' :
+                  u.status === 'done' ? 'text-[#4B6355]' :
                   u.status === 'error' ? 'text-red-400' :
                   u.status === 'waiting' ? 'text-gray-300' : 'text-gray-400'
                 }`}>
@@ -583,7 +651,7 @@ export default function ImagesPage() {
                 <label className="text-xs font-medium text-gray-500 block mb-1.5">Target EPSG <span className="font-normal text-gray-400">(optional)</span></label>
                 <input type="text" placeholder={currentEpsg ? `leave blank to keep ${currentEpsg}` : 'e.g. 32721'} value={transform.new_epsg}
                   onChange={e => setTransform({ ...transform, new_epsg: e.target.value })}
-                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] focus:ring-2 focus:ring-[#6AA8A0]/10 transition-all" />
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] focus:ring-2 focus:ring-[#8FAE96]/10 transition-all" />
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {(['new_resolution_x', 'new_resolution_y'] as const).map(k => (
@@ -591,7 +659,7 @@ export default function ImagesPage() {
                     <label className="text-xs font-medium text-gray-500 block mb-1.5">Resolution {k.includes('x') ? 'X' : 'Y'} (m) <span className="font-normal text-gray-400">(opt.)</span></label>
                     <input type="text" placeholder="optional" value={transform[k]}
                       onChange={e => setTransform({ ...transform, [k]: e.target.value })}
-                      className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] transition-all" />
+                      className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all" />
                   </div>
                 ))}
               </div>
@@ -602,7 +670,7 @@ export default function ImagesPage() {
             <div className="flex gap-2 mt-6">
               <button onClick={handleTransform}
                 disabled={transforming || (!transform.new_epsg && !transform.new_resolution_x && !transform.new_resolution_y)}
-                className="flex-1 bg-[#3D7A72] text-white py-2.5 rounded-xl text-sm font-medium hover:bg-[#2A5750] transition-colors disabled:opacity-50 shadow-sm">
+                className="flex-1 bg-[#4B6355] text-white py-2.5 rounded-xl text-sm font-medium hover:bg-[#405448] transition-colors disabled:opacity-50 shadow-sm">
                 {transforming ? 'Queuing...' : 'Run transform'}
               </button>
               <button onClick={() => { setShowTransform(false); setSelectedId(null) }}
@@ -635,9 +703,9 @@ export default function ImagesPage() {
       {!isLoaded || loading ? (
         <Spinner text="Loading images..." />
       ) : images.length === 0 && uploads.length === 0 ? (
-        <div className="bg-white rounded-2xl border-2 border-dashed border-gray-200 p-20 text-center cursor-pointer hover:border-[#A0CECC] hover:bg-[#F4F9F9] transition-all group"
+        <div className="bg-white rounded-2xl border-2 border-dashed border-gray-200 p-20 text-center cursor-pointer hover:border-[#D8E3D2] hover:bg-[#F4F9F9] transition-all group"
           onClick={() => fileRef.current?.click()}>
-          <div className="w-12 h-12 rounded-2xl bg-[#EEF7F6] flex items-center justify-center mx-auto mb-4 text-[#6AA8A0]">
+          <div className="w-12 h-12 rounded-2xl bg-[#F4F6F1] flex items-center justify-center mx-auto mb-4 text-[#8FAE96]">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-6 h-6"><path fillRule="evenodd" d="M1 5.25A2.25 2.25 0 0 1 3.25 3h13.5A2.25 2.25 0 0 1 19 5.25v9.5A2.25 2.25 0 0 1 16.75 17H3.25A2.25 2.25 0 0 1 1 14.75v-9.5Zm1.5 5.81v3.69c0 .414.336.75.75.75h13.5a.75.75 0 0 0 .75-.75v-2.69l-2.22-2.219a.75.75 0 0 0-1.06 0l-1.91 1.909.47.47a.75.75 0 1 1-1.06 1.06L6.53 8.091a.75.75 0 0 0-1.06 0l-2.97 2.97ZM12 7a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z" clipRule="evenodd"/></svg>
           </div>
           <p className="text-gray-500 text-sm font-medium">Click to upload raster images</p>
@@ -647,7 +715,7 @@ export default function ImagesPage() {
         <>
           {/* Bulk action bar */}
           {selected.size > 0 && (
-            <div className="mb-3 flex items-center gap-3 bg-[#1A2624] text-white rounded-xl px-4 py-2.5 text-sm">
+            <div className="mb-3 flex items-center gap-3 bg-[#223027] text-white rounded-xl px-4 py-2.5 text-sm">
               <span className="font-semibold">{selected.size} selected</span>
               <div className="flex-1" />
               <button onClick={handleBulkDownload}
@@ -698,7 +766,7 @@ export default function ImagesPage() {
                     <th className="px-4 py-3 w-8">
                       <input type="checkbox" checked={paged.length > 0 && paged.every(i => selected.has(i.id))}
                         onChange={toggleSelectAllOnPage}
-                        className="cursor-pointer accent-[#3D7A72]" />
+                        className="cursor-pointer accent-[#4B6355]" />
                     </th>
                     <th className="text-left px-4 py-3 text-xs font-medium tracking-widest uppercase text-gray-400 w-14">Preview</th>
                     {([
@@ -724,11 +792,12 @@ export default function ImagesPage() {
                 <tbody>
                   {paged.map(img => {
                     const isActive = activeImageIds.has(img.id)
+                    const activeLabel = activeJobTypeMap[img.id] === 'ml_inference' ? 'Running model' : 'Processing'
                     return (
-                      <tr key={img.id} className={`border-b border-gray-50 transition-colors duration-700 ${highlighted.has(img.id) ? 'bg-[#EEF7F6]' : selected.has(img.id) ? 'bg-[#F4F9F9]' : 'hover:bg-[#F4F9F9]'}`}>
+                      <tr key={img.id} className={`border-b border-gray-50 transition-colors duration-700 ${highlighted.has(img.id) ? 'bg-[#F4F6F1]' : selected.has(img.id) ? 'bg-[#F4F9F9]' : 'hover:bg-[#F4F9F9]'}`}>
                         <td className="px-4 py-3">
                           <input type="checkbox" checked={selected.has(img.id)} onChange={() => toggleSelected(img.id)}
-                            className="cursor-pointer accent-[#3D7A72]" />
+                            className="cursor-pointer accent-[#4B6355]" />
                         </td>
                         {/* Thumbnail column */}
                         <td className="px-4 py-3">
@@ -760,8 +829,10 @@ export default function ImagesPage() {
                         {/* Status */}
                         <td className="px-4 py-3 w-36 whitespace-nowrap">
                           <div className="flex items-center gap-1.5">
-                            <span className={`text-xs px-2 py-1 rounded-full font-medium inline-flex items-center gap-1.5 ${isActive ? 'bg-amber-50 text-amber-600' : statusBadge[img.status] || 'bg-gray-50 text-gray-500'}`}>
-                              {isActive && <SpinIcon />}{isActive ? 'Processing' : img.status}
+                            <span
+                              title={!isActive && img.status === 'failed' && img.error_message ? img.error_message : undefined}
+                              className={`text-xs px-2 py-1 rounded-full font-medium inline-flex items-center gap-1.5 ${isActive ? 'bg-amber-50 text-amber-600' : statusBadge[img.status] || 'bg-gray-50 text-gray-500'} ${!isActive && img.status === 'failed' && img.error_message ? 'cursor-help' : ''}`}>
+                              {isActive && <SpinIcon />}{isActive ? activeLabel : img.status}
                             </span>
                             {isActive && (
                               <button onClick={() => handleCancelImageJob(img.id)} disabled={cancellingImg === img.id}
@@ -771,20 +842,26 @@ export default function ImagesPage() {
                               </button>
                             )}
                           </div>
+                          {!isActive && img.status === 'failed' && img.error_message && (
+                            <p title={img.error_message}
+                              className="mt-1 text-[11px] leading-snug text-red-500 whitespace-normal line-clamp-2 max-w-[220px] cursor-help">
+                              {img.error_message}
+                            </p>
+                          )}
                         </td>
                         {/* Actions: Map → Reproject → Download → Delete */}
                         <td className="px-4 py-3 w-32">
                           <div className="flex items-center gap-0.5">
                             <button onClick={() => viewOnMap(img)} title="View on map" disabled={img.status !== 'ready' || isActive}
-                              className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
+                              className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
                               <MapIcon />
                             </button>
                             <button onClick={() => { setSelectedId(img.id); setShowTransform(true) }} title="Reproject" disabled={isActive}
-                              className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
+                              className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
                               <ReprojIcon />
                             </button>
                             <button onClick={() => handleDownload(img.id)} title="Download" disabled={img.status !== 'ready' || isActive}
-                              className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
+                              className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
                               <DownloadIcon />
                             </button>
                             <button onClick={() => { setDeletingId(img.id); setShowDeleteConfirm(true) }} title="Delete" disabled={isActive || (isDeleting && deletingId === img.id)}
@@ -810,7 +887,7 @@ export default function ImagesPage() {
                   className="px-3 py-1.5 text-xs border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-default">← Prev</button>
                 {Array.from({ length: totalPages }, (_, i) => i + 1).map(p => (
                   <button key={p} onClick={() => setPage(p)}
-                    className={`w-8 h-8 text-xs rounded-lg transition-colors cursor-pointer ${p === page ? 'bg-[#3D7A72] text-white' : 'border border-gray-200 hover:bg-gray-50 text-gray-600'}`}>
+                    className={`w-8 h-8 text-xs rounded-lg transition-colors cursor-pointer ${p === page ? 'bg-[#4B6355] text-white' : 'border border-gray-200 hover:bg-gray-50 text-gray-600'}`}>
                     {p}
                   </button>
                 ))}

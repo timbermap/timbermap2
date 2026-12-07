@@ -1,7 +1,6 @@
 'use client'
 import { useEffect, useState } from 'react'
 import { useUser } from '@clerk/nextjs'
-import Link from 'next/link'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'https://timbermap-api-tjrp7tcqaa-uc.a.run.app'
 
@@ -14,7 +13,7 @@ type AccountInfo = {
 const TIER_LABEL: Record<string, string> = { basic: 'Basic', pro: 'Pro', custom: 'Custom' }
 const TIER_BADGE: Record<string, string> = {
   basic:  'bg-gray-100 text-gray-500',
-  pro:    'bg-[#EEF7F6] text-[#3D7A72] border border-[#A0CECC]/50',
+  pro:    'bg-[#F4F6F1] text-[#4B6355] border border-[#D8E3D2]/50',
   custom: 'bg-[#FBF6EA] text-[#96814A] border border-[#E6D9AE]',
 }
 
@@ -74,7 +73,7 @@ export default function SubscriptionPage() {
 
   return (
     <div className="max-w-lg">
-      <h1 className="text-lg font-semibold text-[#1A2624] mb-1">Subscription</h1>
+      <h1 className="text-lg font-semibold text-[#223027] mb-1">Subscription</h1>
       <p className="text-sm text-gray-400 mb-6">Your plan, usage and how to upgrade.</p>
 
       {/* Plan card */}
@@ -88,7 +87,7 @@ export default function SubscriptionPage() {
           </div>
           <div className="text-right">
             <p className="text-xs text-gray-400 mb-1">Renews / expires</p>
-            <p className="text-sm font-medium text-[#1A2624]">
+            <p className="text-sm font-medium text-[#223027]">
               {account.plan_expires_at ? fmtDate(account.plan_expires_at) : (tier === 'custom' ? 'Negotiated with your account manager' : 'No expiration')}
             </p>
           </div>
@@ -104,7 +103,7 @@ export default function SubscriptionPage() {
           </div>
           {storageLimitBytes && (
             <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden">
-              <div className={`h-full rounded-full ${storagePct > 90 ? 'bg-red-400' : 'bg-[#6AA8A0]'}`} style={{ width: `${storagePct}%` }} />
+              <div className={`h-full rounded-full ${storagePct > 90 ? 'bg-red-400' : 'bg-[#8FAE96]'}`} style={{ width: `${storagePct}%` }} />
             </div>
           )}
         </div>
@@ -114,30 +113,6 @@ export default function SubscriptionPage() {
           </p>
         )}
       </div>
-
-      {/* Organization — teams are a Pro+ perk, not shown to Basic accounts */}
-      {tier !== 'basic' && (
-        account.is_organization ? (
-          <div className="bg-[#EEF7F6] border border-[#A0CECC]/50 rounded-2xl p-5 mb-5">
-            <p className="text-sm font-semibold text-[#2A5750] mb-1">Team account</p>
-            <p className="text-xs text-[#3D7A72] mb-3">Usage above is shared across your whole team.</p>
-            <Link href="/dashboard/team" className="text-xs font-semibold text-[#3D7A72] hover:underline">
-              Manage team →
-            </Link>
-          </div>
-        ) : (
-          <div className="bg-white border border-gray-100 rounded-2xl p-5 mb-5">
-            <p className="text-sm font-semibold text-[#1A2624] mb-1">Working alone?</p>
-            <p className="text-xs text-gray-500 mb-3">
-              Create a team to invite teammates onto this account — everyone keeps their own workspace, usage is pooled together.
-            </p>
-            <Link href="/dashboard/team"
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#3D7A72] hover:underline">
-              Create team →
-            </Link>
-          </div>
-        )
-      )}
 
       {/* Upgrade */}
       {tier !== 'custom' && (

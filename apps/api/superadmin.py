@@ -89,7 +89,7 @@ async def require_superadmin(clerk_id: str = Header(..., alias="x-clerk-id")) ->
 class CreateModelRequest(BaseModel):
     name: str; slug: str; description: str = ""; pipeline_type: str
     version: str = "1.0"; output_types: list = []; inference_config: dict = {}
-    phase2_config: dict = {}; worker_type: str = "ml"
+    phase2_config: dict = {}; worker_type: str = "ml"; type: str = "ml"
 
 class UpdateModelRequest(BaseModel):
     name: Optional[str] = None; description: Optional[str] = None
@@ -98,6 +98,10 @@ class UpdateModelRequest(BaseModel):
     output_types: Optional[list] = None; is_active: Optional[bool] = None
     required_vector_input: Optional[dict] = None
     required_gsd_cm: Optional[float] = None; image_type_note: Optional[str] = None
+    min_bands: Optional[int] = None; requires_second_image: Optional[bool] = None
+    product_card: Optional[dict] = None
+    is_free: Optional[bool] = None
+    is_public: Optional[bool] = None
 
 class ArtifactConfirmRequest(BaseModel):
     artifact_key: str; gcs_path: str; file_size: int = 0; checksum: str = ""
@@ -117,6 +121,10 @@ class SetPlanExpirationRequest(BaseModel):
 class SetAccountLimitsRequest(BaseModel):
     storage_limit_gb: Optional[int] = None  # null clears the override, falls back to tier default
     weekly_job_limit: Optional[int] = None
+
+class SetAccountFeaturesRequest(BaseModel):
+    teams_enabled: Optional[bool] = None  # null clears the override, falls back to plan default
+    aliases_enabled: Optional[bool] = None
 
 class SetTierLimitRequest(BaseModel):
     storage_limit_gb: Optional[int] = None
@@ -221,6 +229,32 @@ def clerk_user_by_email(email: str, _: str = Depends(require_superadmin)):
     return {
         "clerk_id": u["id"],
         "email": email,
+        "username": u.get("username"),
+        "created_at": u.get("created_at"),
+    }
+
+@router.get("/clerk-user-by-username")
+def clerk_user_by_username(username: str, _: str = Depends(require_superadmin)):
+    """Same as clerk-user-by-email, for the users who signed up with only a
+    username (no email) — e.g. those whose webhook never fired before the
+    Clerk endpoint was fixed, so they have no row in our DB yet."""
+    if not CLERK_SECRET_KEY:
+        raise HTTPException(500, "CLERK_SECRET_KEY not configured")
+    r = http_requests.get(
+        "https://api.clerk.com/v1/users",
+        params={"username": [username]},
+        headers={"Authorization": f"Bearer {CLERK_SECRET_KEY}"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    users = r.json()
+    if not users:
+        raise HTTPException(404, "No Clerk user with that username")
+    u = users[0]
+    emails = u.get("email_addresses") or []
+    return {
+        "clerk_id": u["id"],
+        "email": emails[0].get("email_address") if emails else None,
         "username": u.get("username"),
         "created_at": u.get("created_at"),
     }
@@ -393,6 +427,22 @@ def set_superadmin(target_clerk_id: str, req: SetSuperadminRequest, _: str = Dep
     if not row: raise HTTPException(404, "User not found")
     return {"updated": True, "clerk_id": target_clerk_id, "is_superadmin": req.is_superadmin}
 
+@router.delete("/users/{target_clerk_id}/content")
+def delete_user_content(target_clerk_id: str, _: str = Depends(require_superadmin)):
+    """Wipes a user's images, vectors, jobs, GCS files and PostGIS data via
+    the cleanup worker, but keeps their login/account row intact."""
+    if not database.get_user_id(target_clerk_id):
+        raise HTTPException(404, "User not found")
+    try:
+        r = http_requests.delete(
+            f"{CLEANUP_WORKER_URL}/user/{target_clerk_id}/content",
+            headers=cleanup_worker_headers(), timeout=120,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        raise HTTPException(500, f"Cleanup worker failed: {e}")
+    return r.json()
+
 @router.delete("/users/{target_clerk_id}")
 def delete_user_account(target_clerk_id: str, admin_clerk_id: str = Depends(require_superadmin)):
     """Irreversibly deletes a user: all images, vectors, jobs, GCS files and
@@ -467,6 +517,15 @@ def set_account_limits(target_clerk_id: str, req: SetAccountLimitsRequest, _: st
     if not ok: raise HTTPException(404, "User not found")
     return {"updated": True, "clerk_id": target_clerk_id, "storage_limit_gb": req.storage_limit_gb, "weekly_job_limit": req.weekly_job_limit}
 
+@router.put("/users/{target_clerk_id}/features")
+def set_account_features(target_clerk_id: str, req: SetAccountFeaturesRequest, _: str = Depends(require_superadmin)):
+    """Per-account overrides for Teams and Share-account (email alias) —
+    leave a field null to fall back to the plan default (enabled for
+    pro/custom, disabled for basic). Mainly for custom accounts."""
+    ok = database.superadmin_set_account_features(target_clerk_id, req.teams_enabled, req.aliases_enabled)
+    if not ok: raise HTTPException(404, "User not found")
+    return {"updated": True, "clerk_id": target_clerk_id, "teams_enabled": req.teams_enabled, "aliases_enabled": req.aliases_enabled}
+
 @router.get("/tier-limits")
 def get_tier_limits(_: str = Depends(require_superadmin)):
     return {"tiers": database.get_tier_limits()}
@@ -482,23 +541,34 @@ def set_tier_limit(tier: str, req: SetTierLimitRequest, _: str = Depends(require
 # ── Jobs (admin) ──────────────────────────────────────────────────────────────
 
 @router.get("/jobs")
-def list_all_jobs(status: Optional[str] = None, limit: int = 100,
+def list_all_jobs(status: Optional[str] = None, q: Optional[str] = None, limit: int = 100,
                   _: str = Depends(require_superadmin)):
     conn = database.get_conn(); cur = conn.cursor()
-    where = "WHERE j.status = %s" if status else ""
-    params = (status, limit) if status else (limit,)
+    clauses, params = [], []
+    if status:
+        clauses.append("j.status = %s"); params.append(status)
+    if q:
+        like = f"%{q}%"
+        clauses.append("(u.email ILIKE %s OR u.username ILIKE %s OR m.name ILIKE %s OR COALESCE(i.filename, j.input_ref->>'filename') ILIKE %s)")
+        params += [like, like, like, like]
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
     cur.execute(f"""
         SELECT j.id, j.type, j.status, j.message, j.created_at, j.started_at, j.finished_at,
-               j.summary, u.email, u.username,
-               m.name AS model_name, i.filename AS image_filename, i.area_ha AS image_area_ha,
+               j.summary, u.email, u.username, u.clerk_id AS owner_clerk_id,
+               COALESCE(NULLIF(u.email, ''), u.username) AS user_label,
+               m.name AS model_name, m.pipeline_type AS pipeline_type,
+               COALESCE(i.filename, j.input_ref->>'filename') AS image_filename,
+               COALESCE(i.area_ha, ri.area_ha) AS image_area_ha,
                COALESCE((j.summary->>'area_ha_processed')::float,
-                        (j.summary->>'area_ha')::float, i.area_ha) AS area_ha_processed
+                        (j.summary->>'area_ha')::float, i.area_ha, ri.area_ha) AS area_ha_processed
         FROM jobs j
         JOIN users u ON u.id=j.owner_id
         LEFT JOIN models m ON m.id=j.model_id
         LEFT JOIN images i ON i.id=j.input_image_id
+        LEFT JOIN images ri ON ri.id::text = j.input_ref->>'image_id'
         {where} ORDER BY j.created_at DESC LIMIT %s
-    """, params)
+    """, tuple(params))
     rows = cur.fetchall(); cur.close(); conn.close()
     result = []
     for r in rows:
@@ -507,6 +577,89 @@ def list_all_jobs(status: Optional[str] = None, limit: int = 100,
             if d.get(f): d[f] = d[f].isoformat()
         result.append(d)
     return {"jobs": result}
+
+def resolve_job_input_layer(job_id: str, expiration=timedelta(hours=2)) -> dict | None:
+    """Signed COG of the job's input image, so the map can show what was
+    actually processed underneath the results.
+
+    2026-11 fix (fondo de imagen ausente al abrir el job de OTRA cuenta):
+    the path used to be built from the JOB owner's clerk_id + has_display_cog
+    alone. That breaks whenever the image lives under a different users/<id>/
+    prefix than the job owner (teammate's image, image re-ingested/transformed
+    by a worker that wrote under another clerk_id) or the display COG flag is
+    stale — the signed URL then points at a blob that doesn't exist and the
+    map silently shows no background. Now: also accept jobs whose image id is
+    only in input_ref, derive candidate prefixes from the image's own
+    gcs_path + image owner + job owner, and sign the first blob that exists."""
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("""
+        SELECT i.id, i.has_display_cog, i.bbox_minx, i.bbox_miny, i.bbox_maxx, i.bbox_maxy,
+               i.filename, i.gcs_path, iu.clerk_id AS image_owner_clerk_id,
+               ju.clerk_id AS job_owner_clerk_id
+        FROM jobs j
+        JOIN images i ON i.id::text = COALESCE(j.input_image_id::text, j.input_ref->>'image_id')
+        LEFT JOIN users iu ON iu.id = i.owner_id
+        LEFT JOIN users ju ON ju.id = j.owner_id
+        WHERE j.id = %s
+    """, (job_id,))
+    row = cur.fetchone(); cur.close(); conn.close()
+    if not row:
+        return None
+    prefixes: list[str] = []
+    gp = row.get("gcs_path") or ""
+    if gp.startswith("users/") and gp.count("/") >= 2:
+        prefixes.append(gp.split("/")[1])
+    for c in (row.get("image_owner_clerk_id"), row.get("job_owner_clerk_id")):
+        if c and c not in prefixes:
+            prefixes.append(c)
+    subdirs = ["cogs_display", "cogs"] if row["has_display_cog"] is not False else ["cogs", "cogs_display"]
+    bucket = storage.Client().bucket(GCS_BUCKET)
+    path = None
+    for pfx in prefixes:
+        for sd in subdirs:
+            cand = f"users/{pfx}/{sd}/{row['id']}.tif"
+            try:
+                if bucket.blob(cand).exists():
+                    path = cand
+                    break
+            except Exception:
+                continue
+        if path:
+            break
+    if not path:
+        return None
+    url = bucket.blob(path).generate_signed_url(version="v4", expiration=expiration, method="GET")
+    bbox = None
+    if all(row[k] is not None for k in ["bbox_minx", "bbox_miny", "bbox_maxx", "bbox_maxy"]):
+        bbox = [float(row["bbox_minx"]), float(row["bbox_miny"]), float(row["bbox_maxx"]), float(row["bbox_maxy"])]
+    return {"id": f"input-{row['id']}", "name": f"{row['filename']} (entrada)",
+            "type": "raster", "cog_url": url, "bbox": bbox}
+
+
+@router.get("/jobs/{job_id}/input-layer")
+def job_input_layer(job_id: str, _: str = Depends(require_superadmin)):
+    return {"layer": resolve_job_input_layer(job_id)}
+
+def _signed_download(gcs_path: str, filename: str) -> str:
+    return storage.Client().bucket(GCS_BUCKET).blob(gcs_path).generate_signed_url(
+        version="v4", expiration=timedelta(hours=1), method="GET",
+        response_disposition=f'attachment; filename="{filename}"')
+
+@router.get("/images/{image_id}/download-url")
+def admin_image_download_url(image_id: str, _: str = Depends(require_superadmin)):
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("SELECT filename, gcs_path FROM images WHERE id = %s", (image_id,))
+    row = cur.fetchone(); cur.close(); conn.close()
+    if not row: raise HTTPException(404, "Image not found")
+    return {"url": _signed_download(row["gcs_path"], row["filename"])}
+
+@router.get("/vectors/{vector_id}/download-url")
+def admin_vector_download_url(vector_id: str, _: str = Depends(require_superadmin)):
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("SELECT filename, gcs_path FROM vectors WHERE id = %s", (vector_id,))
+    row = cur.fetchone(); cur.close(); conn.close()
+    if not row: raise HTTPException(404, "Vector not found")
+    return {"url": _signed_download(row["gcs_path"], row["filename"])}
 
 @router.get("/jobs/queue")
 def list_queue(_: str = Depends(require_superadmin)):
@@ -533,6 +686,31 @@ def edit_job(job_id: str, req: EditJobRequest, _: str = Depends(require_superadm
     row = cur.fetchone(); conn.commit(); cur.close(); conn.close()
     if not row: raise HTTPException(404, "Job not found")
     return {"updated": True, "job_id": job_id}
+
+@router.post("/job-outputs/{output_id}/reshuffle-tiles-table")
+def reshuffle_tiles_table(output_id: str, _: str = Depends(require_superadmin)):
+    """One-off fix for a points_tiles table written before rows were
+    shuffled at push time (see blob_detection.py) — its physical row order
+    followed the raster's tile scan, so a cheap unordered LIMIT in the tiles
+    endpoint kept only whichever single corner the scan happened to start
+    from. Re-orders the table randomly on disk so that plain LIMIT becomes
+    an unbiased sample again, without needing to sort on every tile request."""
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute(
+        "SELECT gcs_path FROM job_outputs WHERE id=%s AND output_type='points_tiles'",
+        (output_id,),
+    )
+    row = cur.fetchone()
+    if not row or not row["gcs_path"]:
+        cur.close(); conn.close()
+        raise HTTPException(404, "No points_tiles output with that id")
+    table = row["gcs_path"]
+    cur.execute(f'CREATE TABLE "job_vectors"."{table}_shuffled" AS '
+                f'SELECT * FROM "job_vectors"."{table}" ORDER BY random()')
+    cur.execute(f'DROP TABLE "job_vectors"."{table}"')
+    cur.execute(f'ALTER TABLE "job_vectors"."{table}_shuffled" RENAME TO "{table}"')
+    conn.commit(); cur.close(); conn.close()
+    return {"reshuffled": True, "table": table}
 
 @router.delete("/jobs/{job_id}/cancel")
 def cancel_job(job_id: str, _: str = Depends(require_superadmin)):
@@ -610,7 +788,7 @@ def retry_job(job_id: str, _: str = Depends(require_superadmin)):
             target_epsg=input_ref.get("new_epsg"),
         )
     else:
-        # Model-driven job: ML inference or raster analysis (e.g. gap_detection)
+        # Model-driven job: ML inference or raster analysis (e.g. landcover_segmentation)
         params = job.get("input_params") or {}
         if isinstance(params, str):
             try: params = json.loads(params)
@@ -629,6 +807,90 @@ def retry_job(job_id: str, _: str = Depends(require_superadmin)):
                 params=params,
             )
     return {"retried": True, "job_id": job_id}
+
+
+@router.get("/gcs/signed-url")
+def gcs_signed_url(path: str, _: str = Depends(require_superadmin)):
+    """Admin-only: signs a download URL for an arbitrary path in the data
+    bucket — for artifacts that exist in GCS but aren't (or are no longer)
+    registered as a job_output, e.g. the counting pipeline's probability
+    raster (walked back from visible/downloadable 2026-10-22, but still
+    written to a deterministic path — see blob_detection.py — for
+    pipeline.run_pipeline_reuse_prob and admin inspection)."""
+    try:
+        url = storage.Client().bucket(GCS_BUCKET).blob(path).generate_signed_url(
+            version="v4", expiration=timedelta(hours=1), method="GET",
+        )
+    except Exception as e:
+        raise HTTPException(404, f"Could not sign URL for {path}: {e}")
+    return {"url": url}
+
+
+@router.post("/jobs/cleanup-probability-outputs")
+def cleanup_probability_outputs(_: str = Depends(require_superadmin)):
+    """One-off (2026-10-22): removes the job_outputs catalog rows that made
+    the counting pipeline's probability raster visible/downloadable to
+    users — walked back per explicit request, see blob_detection.py's
+    comment at the upload site. Only drops the catalog row; the GCS file
+    itself is untouched (still needed by pipeline.run_pipeline_reuse_prob
+    for re-running phase 2 without repeating inference)."""
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("""
+        DELETE FROM job_outputs
+        WHERE output_type = 'raster_cog' AND label LIKE '%Probabilidad%'
+        RETURNING id
+    """)
+    deleted = cur.fetchall()
+    conn.commit(); cur.close(); conn.close()
+    return {"deleted_count": len(deleted)}
+
+
+@router.post("/jobs/{job_id}/reprocess-detection")
+def reprocess_detection(job_id: str, _: str = Depends(require_superadmin)):
+    """Creates a NEW job that re-runs only phase 2 (detection) against
+    job_id's already-generated probability raster, using the model's
+    CURRENT phase2_config/detection method — for re-tuning the blob
+    detector (e.g. a new detection_method default) without repeating
+    phase 1's expensive multi-pass inference. See
+    pipeline.run_pipeline_reuse_prob (ml-worker) for how the source raster
+    is located — straight from its deterministic GCS path, not through
+    job_id's own job_outputs row (built to work around exactly that row
+    going missing on some jobs; see that function's docstring)."""
+    from tasks import enqueue_ml_reprocess
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("""
+        SELECT j.*, u.clerk_id AS owner_clerk_id
+        FROM jobs j JOIN users u ON u.id = j.owner_id
+        WHERE j.id = %s
+    """, (job_id,))
+    job = cur.fetchone()
+    if not job:
+        cur.close(); conn.close()
+        raise HTTPException(404, "Job not found")
+    if job["type"] != "ml_inference" or not job.get("input_image_id") or not job.get("model_id"):
+        cur.close(); conn.close()
+        raise HTTPException(400, "Only ml_inference jobs with an image and model can be reprocessed")
+
+    params = job.get("input_params") or {}
+    if isinstance(params, str):
+        try: params = json.loads(params)
+        except Exception: params = {}
+
+    new_job_id = database.insert_job_ml(
+        owner_id=str(job["owner_id"]), model_id=str(job["model_id"]),
+        image_id=str(job["input_image_id"]),
+        vector_id=str(job["input_vector_id"]) if job.get("input_vector_id") else None,
+        params=params,
+    )
+    cur.close(); conn.close()
+
+    enqueue_ml_reprocess(
+        job_id=new_job_id, model_id=str(job["model_id"]),
+        image_id=str(job["input_image_id"]),
+        vector_id=str(job["input_vector_id"]) if job.get("input_vector_id") else None,
+        params=params, source_job_id=job_id,
+    )
+    return {"job_id": new_job_id, "source_job_id": job_id, "status": "queued"}
 
 # ── Images (admin) ────────────────────────────────────────────────────────────
 
@@ -698,6 +960,74 @@ def admin_reprocess_image(image_id: str, _: str = Depends(require_superadmin)):
     conn.commit(); cur.close(); conn.close()
     enqueue_raster_ingest(job_id=job_id, image_id=image_id, gcs_path=img["gcs_path"], filename=img["filename"], clerk_id=img["clerk_id"])
     return {"reprocessing": True, "image_id": image_id, "job_id": job_id}
+
+
+@router.post("/images/backfill-derived-sizes")
+def backfill_derived_sizes(_: str = Depends(require_superadmin)):
+    """One-off catch-up for images ingested before cog_filesize/
+    thumbnail_filesize/display_cog_filesize existed — new ingests populate
+    these themselves (ingest_job.py), this just fills the gap for rows
+    already 'ready'. Missing individual artifacts (e.g. no display COG)
+    are left NULL rather than guessed at."""
+    database.ensure_derived_size_columns()
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("""
+        SELECT id, owner_id, has_display_cog FROM images
+        WHERE status = 'ready' AND cog_filesize IS NULL
+    """)
+    rows = cur.fetchall()
+    bucket = storage.Client().bucket(GCS_BUCKET)
+    updated, skipped = [], []
+    for row in rows:
+        cur.execute("SELECT clerk_id FROM users WHERE id = %s", (row["owner_id"],))
+        u = cur.fetchone()
+        if not u:
+            skipped.append(row["id"]); continue
+        clerk_id = u["clerk_id"]
+        sizes = {}
+        for field, path in [
+            ("cog_filesize", f"users/{clerk_id}/cogs/{row['id']}.tif"),
+            ("thumbnail_filesize", f"users/{clerk_id}/thumbnails/{row['id']}.jpg"),
+        ]:
+            blob = bucket.blob(path)
+            try:
+                blob.reload(); sizes[field] = blob.size or 0
+            except Exception:
+                sizes[field] = None
+        if row["has_display_cog"]:
+            blob = bucket.blob(f"users/{clerk_id}/cogs_display/{row['id']}.tif")
+            try:
+                blob.reload(); sizes["display_cog_filesize"] = blob.size or 0
+            except Exception:
+                sizes["display_cog_filesize"] = None
+        set_clause = ", ".join(f"{k} = %s" for k in sizes)
+        cur.execute(f"UPDATE images SET {set_clause} WHERE id = %s", (*sizes.values(), row["id"]))
+        updated.append(row["id"])
+    conn.commit(); cur.close(); conn.close()
+    return {"updated": len(updated), "skipped": len(skipped), "image_ids": updated}
+
+
+@router.post("/images/{image_id}/fix-filesize")
+def fix_image_filesize(image_id: str, _: str = Depends(require_superadmin)):
+    """Recomputes filesize from the actual GCS object — for rows where it
+    was never recorded correctly (e.g. a manually re-confirmed upload where
+    the real byte count wasn't on hand). Ground truth, not an estimate."""
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("SELECT gcs_path FROM images WHERE id=%s", (image_id,))
+    row = cur.fetchone()
+    if not row:
+        cur.close(); conn.close()
+        raise HTTPException(404, "Image not found")
+    try:
+        blob = storage.Client().bucket(GCS_BUCKET).blob(row["gcs_path"])
+        blob.reload()
+        size = blob.size or 0
+    except Exception as e:
+        cur.close(); conn.close()
+        raise HTTPException(404, f"Source file not in GCS, can't recompute size: {e}")
+    cur.execute("UPDATE images SET filesize=%s WHERE id=%s", (size, image_id))
+    conn.commit(); cur.close(); conn.close()
+    return {"updated": True, "image_id": image_id, "filesize": size}
 
 
 class AdminTransformRequest(BaseModel):
@@ -782,7 +1112,7 @@ def list_all_vectors(limit: int = 200, _: str = Depends(require_superadmin)):
     conn = database.get_conn(); cur = conn.cursor()
     cur.execute("""
         SELECT v.id, v.filename, v.status, v.created_at, v.gcs_path,
-               v.epsg, v.filesize AS file_size_bytes,
+               v.epsg, v.filesize AS file_size_bytes, v.area_ha,
                u.email, u.username, u.clerk_id
         FROM vectors v
         JOIN users u ON u.id = v.owner_id
@@ -838,6 +1168,23 @@ def admin_reprocess_vector(vector_id: str, _: str = Depends(require_superadmin))
     return {"reprocessing": True, "vector_id": vector_id, "job_id": job_id}
 
 # ── System ────────────────────────────────────────────────────────────────────
+
+@router.get("/db/connections")
+def db_connection_health(_: str = Depends(require_superadmin)):
+    """Postgres's actual connection ceiling + current usage — this instance
+    is db-f1-micro (the smallest Cloud SQL tier), and the app's own pool
+    size (database.py's ThreadedConnectionPool maxconn) needs to stay under
+    whatever headroom is actually available across every service sharing
+    this one database, not just guessed at."""
+    conn = database.get_conn(); cur = conn.cursor()
+    cur.execute("SHOW max_connections")
+    max_conn = cur.fetchone()["max_connections"]
+    cur.execute("SELECT count(*) AS n FROM pg_stat_activity")
+    current = cur.fetchone()["n"]
+    cur.execute("SELECT usename, count(*) AS n FROM pg_stat_activity GROUP BY usename ORDER BY n DESC")
+    by_user = [dict(r) for r in cur.fetchall()]
+    cur.close(); conn.close()
+    return {"max_connections": max_conn, "current_connections": current, "by_user": by_user}
 
 @router.get("/db/tables")
 def list_db_tables(_: str = Depends(require_superadmin)):

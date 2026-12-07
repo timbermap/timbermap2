@@ -2,7 +2,7 @@
 @import "tailwindcss";
 
 :root {
-  --brand: #3D7A72; --brand-dark: #2A5750; --brand-mid: #6AA8A0;
-  --brand-light: #D6EEED; --brand-pale: #EEF7F6; --brand-border: #A0CECC; --brand-text: #1A2624;
+  --brand: #4B6355; --brand-dark: #405448; --brand-mid: #8FAE96;
+  --brand-light: #C9DCC3; --brand-pale: #F4F6F1; --brand-border: #D8E3D2; --brand-text: #223027;
 }
-body { font-family: var(--font-jakarta), 'Plus Jakarta Sans', system-ui, sans-serif; -webkit-font-smoothing: antialiased; color: var(--brand-text); background: #F4F7F7; }
+body { font-family: var(--font-jakarta), 'Plus Jakarta Sans', system-ui, sans-serif; -webkit-font-smoothing: antialiased; color: var(--brand-text); background: #F4F6F1; }

@@ -1,0 +1,29 @@
+{
+  "model_id": "49fb8b8e-7d5f-4b77-8093-695cee7c3b82",
+  "name": "Conteo Adultos MdP (prueba)",
+  "slug": "conteo-adultos-mdp-prueba",
+  "pipeline_type": "blob_detection",
+  "runner": "workers/ml/runners/blob_detection.py",
+  "gcs_weights_prefix": "models/49fb8b8e-7d5f-4b77-8093-695cee7c3b82/",
+  "is_free": false,
+  "is_public": false,
+  "required_gsd_cm": 10,
+  "min_bands": 3,
+  "image_type_note": "RGB aerial or satellite orthomosaic",
+  "output_types": ["geojson", "shapefile", "vector_tiles"],
+  "note": "Modelo de prueba interno, solo habilitado para sebastian@timbermap.com. Misma arquitectura que 008 (250x250x3 -> 250x250x1, 1.96M params), detector de prod por defecto (seeded_watershed).",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter) — copia local en ~/Documents/00_AI_Timbermap",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "01_MdP_RGB/4_training_model/model_adulto.h5",
+    "means": "01_MdP_RGB/3_train_array/normdata_meanarray_adulto.npy",
+    "stds": "01_MdP_RGB/3_train_array/normdata_stdarray_adulto.npy"
+  },
+  "trained_at": "2022-08-26 (mtime copia local)",
+  "weights_md5": {
+    "weights": "40c8cc6b2069cb5df888427457a873cd",
+    "means": "ca4b198cc8e256b2e78fb197112e64c5",
+    "stds": "92cf46444ecd392beb96f27c1b0b6eda"
+  },
+  "weights_verified_against_server": "no (VM apagada el 2026-11-10)"
+}

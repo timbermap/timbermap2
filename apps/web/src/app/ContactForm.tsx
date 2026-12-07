@@ -18,11 +18,11 @@ export default function ContactForm() {
 
   if (status === 'success') return (
     <div className="cf-wrap cf-success">
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" width="32" height="32" style={{color:'#6AA8A0'}}>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" width="32" height="32" style={{color:'#8FAE96'}}>
         <path fillRule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm3.857-9.809a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5Z" clipRule="evenodd"/>
       </svg>
       <h3>Message sent!</h3>
-      <p>We&apos;ll get back to you at <strong style={{color:'#A0CECC'}}>{form.email}</strong> within 24 hours.</p>
+      <p>We&apos;ll get back to you at <strong style={{color:'#D8E3D2'}}>{form.email}</strong> within 24 hours.</p>
       <style>{styles}</style>
     </div>
   )
@@ -72,8 +72,8 @@ const styles = `
   .cf-group input::placeholder,.cf-group textarea::placeholder { color:rgba(240,247,246,.35); }
   .cf-group input:focus,.cf-group textarea:focus { border-color:rgba(106,168,160,.5);background:rgba(255,255,255,.07); }
   .cf-error { font-size:.8rem;color:#f87171;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.2);border-radius:8px;padding:.6rem .9rem;font-family:'Space Grotesk',system-ui,sans-serif; }
-  .cf-submit { background:#3D7A72;color:white;padding:.8rem;border-radius:9px;font-size:.85rem;font-weight:700;border:none;cursor:pointer;font-family:'Space Grotesk',system-ui,sans-serif;letter-spacing:.03em;transition:background .2s;width:100%; }
-  .cf-submit:hover:not(:disabled) { background:#2A5750; }
+  .cf-submit { background:#4B6355;color:white;padding:.8rem;border-radius:9px;font-size:.85rem;font-weight:700;border:none;cursor:pointer;font-family:'Space Grotesk',system-ui,sans-serif;letter-spacing:.03em;transition:background .2s;width:100%; }
+  .cf-submit:hover:not(:disabled) { background:#405448; }
   .cf-submit:disabled { opacity:.5;cursor:not-allowed; }
   @media(max-width:500px) { .cf-row { grid-template-columns:1fr; } }
 `

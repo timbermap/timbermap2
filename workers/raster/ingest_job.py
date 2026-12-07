@@ -15,6 +15,8 @@ from google.cloud import storage, pubsub_v1
 import psycopg2
 import psycopg2.extras
 
+from ingest_errors import friendly_ingest_error, validate_georeferencing
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -28,6 +30,12 @@ IMAGE_ID = os.environ["INGEST_IMAGE_ID"]
 GCS_PATH = os.environ["INGEST_GCS_PATH"]
 FILENAME = os.environ["INGEST_FILENAME"]
 CLERK_ID = os.environ.get("INGEST_CLERK_ID", "")
+# Set only when the client already confirmed a downsample via
+# /upload/check-size — bypasses the size guard in convert_to_cog below and
+# feeds this resolution straight into its gdalwarp call. Never affects the
+# original upload, only the generated COG/thumbnail/display artifacts.
+_target_res_raw = os.environ.get("INGEST_TARGET_RES_M")
+TARGET_RES_M = float(_target_res_raw) if _target_res_raw else None
 
 # Configure GDAL for GCS access
 from osgeo import gdal as _gdal
@@ -60,7 +68,8 @@ def update_job(status: str, message: str):
         SET status      = %s,
             message     = %s,
             started_at  = CASE WHEN status = 'queued' THEN NOW() ELSE started_at END,
-            finished_at = CASE WHEN %s IN ('done','failed') THEN NOW() ELSE NULL END
+            finished_at = CASE WHEN %s IN ('done','failed') THEN NOW() ELSE NULL END,
+            updated_at  = NOW()
         WHERE id = %s
         """,
         (status, message, status, JOB_ID),
@@ -69,6 +78,32 @@ def update_job(status: str, message: str):
     cur.close()
     conn.close()
     logging.info("[%s] %s — %s", JOB_ID[:8], status, message)
+
+
+_derived_size_columns_ensured = False
+
+def ensure_derived_size_columns():
+    """cog_filesize/thumbnail_filesize/display_cog_filesize — the derived
+    artifacts every ingest generates, which otherwise occupy real GCS space
+    that never counts against the account's storage quota (see
+    get_quota_status in apps/api/database.py)."""
+    global _derived_size_columns_ensured
+    if _derived_size_columns_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        ALTER TABLE images
+            ADD COLUMN IF NOT EXISTS cog_filesize bigint,
+            ADD COLUMN IF NOT EXISTS thumbnail_filesize bigint,
+            ADD COLUMN IF NOT EXISTS display_cog_filesize bigint,
+            ADD COLUMN IF NOT EXISTS error_message text,
+            ADD COLUMN IF NOT EXISTS error_detail text
+    """)
+    conn.commit()
+    cur.close()
+    conn.close()
+    _derived_size_columns_ensured = True
 
 
 def update_image(**kwargs):
@@ -116,12 +151,40 @@ def upload_to_gcs(local_path: str, gcs_dest: str):
 
 # ── Raster processing ─────────────────────────────────────────────────────────
 
+def _is_empty_band(ds, band_index: int) -> bool:
+    """True if a band is alpha-tagged or has no real data (constant value) —
+    covers RGBA exports where band 4 is a transparency mask, and rasters
+    with an unused all-zero/placeholder trailing band."""
+    from osgeo import gdal
+    band = ds.GetRasterBand(band_index)
+    if band.GetColorInterpretation() == gdal.GCI_AlphaBand:
+        return True
+    bmin, bmax, _mean, _std = band.GetStatistics(True, True)
+    return bmax <= bmin
+
+
+def _effective_band_count(tif_path: str) -> int:
+    """Real band count, excluding any trailing alpha/empty bands — a photo
+    exported as RGBA, or with an unused constant 4th band, should read as
+    3 bands, not 4."""
+    from osgeo import gdal
+    gdal.UseExceptions()
+    ds = gdal.Open(tif_path)
+    if ds is None:
+        return 0
+    count = ds.RasterCount
+    while count > 1 and _is_empty_band(ds, count):
+        count -= 1
+    ds = None
+    return count
+
+
 def extract_metadata(tif_path: str) -> dict:
     import rasterio
     from rasterio.warp import transform_bounds
     with rasterio.open(tif_path) as src:
         epsg      = src.crs.to_epsg() if src.crs else None
-        num_bands = src.count
+        num_bands = _effective_band_count(tif_path)
         pixel_x   = abs(src.transform.a)
         pixel_y   = abs(src.transform.e)
         width, height = src.width, src.height
@@ -168,7 +231,38 @@ def generate_thumbnail(tif_path: str, thumb_path: str, size: int = 256):
         Image.fromarray(img_array.astype(np.uint8), "RGB").save(thumb_path, "JPEG", quality=85)
 
 
-def convert_to_cog(input_path: str, output_path: str):
+def _auto_target_resolution_m(input_path: str, estimated_disk_gb: float, safe_target_gb: float = 22.0) -> float | None:
+    """EPSG:3857 pixel size that brings the estimated disk need down to
+    safe_target_gb — mirrors /check-size in main.py (shrink linearly, area
+    scales with the square; correct ground metres → Mercator by 1/cos(lat)).
+    Returns None if the raster has no usable georeference."""
+    import math
+    from osgeo import gdal, osr
+    ds = gdal.Open(input_path)
+    if not ds:
+        return None
+    gt = ds.GetGeoTransform()
+    wkt = ds.GetProjection()
+    w, h = ds.RasterXSize, ds.RasterYSize
+    ds = None
+    if not wkt or not gt or gt[1] == 0:
+        return None
+    srs = osr.SpatialReference(); srs.ImportFromWkt(wkt)
+    pixel_x = abs(gt[1])
+    native_res_m = pixel_x * 111320 if srs.IsGeographic() else pixel_x * (srs.GetLinearUnits() or 1.0)
+    cx, cy = gt[0] + gt[1] * w / 2 + gt[2] * h / 2, gt[3] + gt[4] * w / 2 + gt[5] * h / 2
+    try:
+        wgs = osr.SpatialReference(); wgs.ImportFromEPSG(4326)
+        wgs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        lat = osr.CoordinateTransformation(srs, wgs).TransformPoint(cx, cy)[1]
+    except Exception:
+        lat = 0.0
+    scale = (safe_target_gb / estimated_disk_gb) ** 0.5
+    return round((native_res_m / scale) / math.cos(math.radians(lat)), 4)
+
+
+def convert_to_cog(input_path: str, output_path: str, target_resolution_m: float | None = None):
     import subprocess
     from osgeo import gdal
     gdal.UseExceptions()
@@ -183,18 +277,15 @@ def convert_to_cog(input_path: str, output_path: str):
         ),
     })
 
-    # Detect data bands — exclude alpha
+    # Detect data bands — exclude alpha bands and any trailing band that's
+    # genuinely empty (e.g. an unused constant 4th band with no alpha tag)
     ds = gdal.Open(input_path)
     if ds is None:
         raise RuntimeError(f"Cannot open {input_path}")
-    nbands = ds.RasterCount
-    data_bands = [
-        i for i in range(1, nbands + 1)
-        if ds.GetRasterBand(i).GetColorInterpretation() != gdal.GCI_AlphaBand
-    ]
+    data_bands = list(range(1, ds.RasterCount + 1))
+    while len(data_bands) > 1 and _is_empty_band(ds, data_bands[-1]):
+        data_bands.pop()
     ds = None
-    if not data_bands:
-        data_bands = [1]
 
     band_args = []
     for b in data_bands:
@@ -206,31 +297,48 @@ def convert_to_cog(input_path: str, output_path: str):
         total, used, free = shutil.disk_usage("/tmp")
         logging.info("Disk /tmp: %.1fGB used, %.1fGB free", used/1e9, free/1e9)
 
-    # Check uncompressed size before processing — fail fast if too large for /tmp
-    ds_check = gdal.Open(input_path)
-    if ds_check:
-        w, h = ds_check.RasterXSize, ds_check.RasterYSize
-        nbands_check = len(data_bands)
-        dtype_size = gdal.GetDataTypeSize(ds_check.GetRasterBand(1).DataType) // 8
-        uncompressed_gb = w * h * nbands_check * dtype_size / 1e9
-        ds_check = None
-        logging.info("Uncompressed size estimate: %.1fGB (%dx%d, %d bands)", uncompressed_gb, w, h, nbands_check)
-        # Intermediates use DEFLATE compression (~3:1 ratio on imagery).
-        # Peak disk: warped_compressed + overviews + COG ≈ 1.5× uncompressed
-        estimated_disk_gb = uncompressed_gb * 1.5
-        if estimated_disk_gb > 28:  # 28GB limit (leave 4GB buffer in 32GB /tmp)
-            raise RuntimeError(
-                f"Image too large to process: estimated {estimated_disk_gb:.0f}GB disk needed "
-                f"({uncompressed_gb:.1f}GB uncompressed, {w}×{h}px, {nbands_check} bands). "
-                f"Maximum supported: ~18GB uncompressed. "
-                f"Please reduce resolution or area before uploading."
-            )
+    # Check uncompressed size before processing — fail fast if too large for
+    # /tmp. Skipped when target_resolution_m is already set: the client
+    # already confirmed a downsample via /upload/check-size for exactly
+    # this reason, so re-rejecting here would just undo that confirmation.
+    if target_resolution_m is None:
+        ds_check = gdal.Open(input_path)
+        if ds_check:
+            w, h = ds_check.RasterXSize, ds_check.RasterYSize
+            nbands_check = len(data_bands)
+            dtype_size = gdal.GetDataTypeSize(ds_check.GetRasterBand(1).DataType) // 8
+            uncompressed_gb = w * h * nbands_check * dtype_size / 1e9
+            ds_check = None
+            logging.info("Uncompressed size estimate: %.1fGB (%dx%d, %d bands)", uncompressed_gb, w, h, nbands_check)
+            # Intermediates use DEFLATE compression (~3:1 ratio on imagery).
+            # Peak disk: warped_compressed + overviews + COG ≈ 1.5× uncompressed
+            estimated_disk_gb = uncompressed_gb * 1.5
+            if estimated_disk_gb > 28:  # 28GB limit (leave 4GB buffer in 32GB /tmp)
+                # Too big for full-resolution map artifacts: downsample them
+                # automatically instead of rejecting the upload (the browser
+                # prompt + /upload/check-size path can silently fail, and
+                # clients shouldn't have to re-export). Same formula as
+                # /check-size in main.py. The original upload is never
+                # touched — only the COG/thumbnail/display artifacts.
+                target_resolution_m = _auto_target_resolution_m(input_path, estimated_disk_gb)
+                if target_resolution_m is None:
+                    raise RuntimeError(
+                        f"Image too large to process: estimated {estimated_disk_gb:.0f}GB disk needed "
+                        f"({uncompressed_gb:.1f}GB uncompressed, {w}×{h}px, {nbands_check} bands). "
+                        f"Maximum supported: ~18GB uncompressed. "
+                        f"Please reduce resolution or area before uploading."
+                    )
+                logging.info("Auto-downsample: estimated %.1fGB > 28GB cap → map artifacts at %.4fm/px (EPSG:3857)",
+                             estimated_disk_gb, target_resolution_m)
 
     warped_path = output_path + "_3857.tif"
 
-    # Step 1: reproject to EPSG:3857
+    # Step 1: reproject to EPSG:3857 (and downsample, if the client already
+    # confirmed one — -tr sets the output pixel size directly, in the same
+    # gdalwarp pass, so there's no separate/extra resample step)
     log_disk()
-    logging.info("Step 1/3: gdalwarp → EPSG:3857")
+    logging.info("Step 1/3: gdalwarp → EPSG:3857" +
+                 (f" @ {target_resolution_m}m/px" if target_resolution_m else ""))
     cmd_warp = [
         "gdalwarp", "-t_srs", "EPSG:3857", "-r", "bilinear",
         "-of", "GTiff",
@@ -240,10 +348,22 @@ def convert_to_cog(input_path: str, output_path: str):
         "-wm", "4000", "-multi",
         "--config", "GDAL_CACHEMAX", "2048",
         "--config", "GDAL_NUM_THREADS", "ALL_CPUS",
-    ] + band_args + [input_path, warped_path]
+    ]
+    if target_resolution_m:
+        cmd_warp += ["-tr", str(target_resolution_m), str(target_resolution_m)]
+    cmd_warp += band_args + [input_path, warped_path]
     r1 = subprocess.run(cmd_warp, capture_output=True, text=True, timeout=86400, env=gdal_env)
     if r1.returncode != 0:
-        raise RuntimeError(f"gdalwarp failed: {r1.stderr[:500]}")
+        log_disk()
+        # A negative returncode means the process was killed by a signal
+        # (e.g. -9 = SIGKILL from an OOM kill) rather than exiting on its
+        # own — in that case stderr is typically empty since it never got a
+        # chance to write anything, so surface stdout too and call out the
+        # signal explicitly instead of leaving a blank, unusable message.
+        detail = f"stdout={r1.stdout[:300]} stderr={r1.stderr[:300]}"
+        if r1.returncode < 0:
+            detail = f"killed by signal {-r1.returncode} (likely out of memory/disk) — {detail}"
+        raise RuntimeError(f"gdalwarp failed (rc={r1.returncode}): {detail}")
 
     # Delete source to free disk
     if os.path.exists(input_path) and input_path != warped_path:
@@ -264,7 +384,11 @@ def convert_to_cog(input_path: str, output_path: str):
     if r2.returncode != 0:
         if os.path.exists(warped_path):
             os.remove(warped_path)
-        raise RuntimeError(f"gdaladdo failed: {r2.stderr[:500]}")
+        log_disk()
+        detail = f"stdout={r2.stdout[:300]} stderr={r2.stderr[:300]}"
+        if r2.returncode < 0:
+            detail = f"killed by signal {-r2.returncode} (likely out of memory/disk) — {detail}"
+        raise RuntimeError(f"gdaladdo failed (rc={r2.returncode}): {detail}")
 
     # Step 3: translate to COG
     log_disk()
@@ -316,6 +440,9 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
     nbands = ds.RasterCount
     dtype  = ds.GetRasterBand(1).DataType
     is_byte = dtype == gdal.GDT_Byte
+    logging.info("generate_display_cog: nbands=%d dtype=%s size=%dx%d overviews=%d",
+                 nbands, gdal.GetDataTypeName(dtype), ds.RasterXSize, ds.RasterYSize,
+                 ds.GetRasterBand(1).GetOverviewCount())
     if nbands not in (1, 2, 3, 4):
         ds = None
         return False
@@ -334,8 +461,10 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
     else:
         band_args = []
         for i in range(1, display_bands + 1):
+            logging.info("generate_display_cog: computing stats for band %d...", i)
             band = ds.GetRasterBand(i)
             bmin, bmax, _mean, _std = band.GetStatistics(True, True)
+            logging.info("generate_display_cog: band %d stats min=%s max=%s", i, bmin, bmax)
             if bmax <= bmin:
                 bmax = bmin + 1
             band_args += ["-b", str(i), f"-scale_{i}", str(bmin), str(bmax), "0", "255"]
@@ -358,7 +487,9 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
         "--config", "GDAL_CACHEMAX", "2048",
         cog_path, display_path,
     ]
-    r = subprocess.run(base_cmd, capture_output=True, text=True, timeout=3600, env=gdal_env)
+    logging.info("generate_display_cog: running gdal_translate...")
+    r = subprocess.run(base_cmd, capture_output=True, text=True, timeout=900, env=gdal_env)
+    logging.info("generate_display_cog: gdal_translate done (rc=%d)", r.returncode)
     if r.returncode != 0:
         logging.warning("Display raster generation failed for %s: %s", cog_path, r.stderr[:300])
         return False
@@ -372,7 +503,9 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
         "-r", "average",
         display_path, "2", "4", "8", "16", "32", "64", "128",
     ]
-    r2 = subprocess.run(addo_cmd, capture_output=True, text=True, timeout=3600, env=gdal_env)
+    logging.info("generate_display_cog: running gdaladdo...")
+    r2 = subprocess.run(addo_cmd, capture_output=True, text=True, timeout=900, env=gdal_env)
+    logging.info("generate_display_cog: gdaladdo done (rc=%d)", r2.returncode)
     if r2.returncode != 0:
         logging.warning("Display overview build failed for %s: %s", display_path, r2.stderr[:300])
         return False
@@ -383,6 +516,7 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
 
 def main():
     logging.info("Starting ingest job — job=%s image=%s file=%s", JOB_ID, IMAGE_ID, FILENAME)
+    ensure_derived_size_columns()
 
     try:
         file_size = get_gcs_file_size()
@@ -409,6 +543,11 @@ def main():
             download_from_gcs(src_path)
             logging.info("Download complete (%.0f MB)", size_mb)
 
+            # Fail fast on a raster with nothing to place it on the map
+            # (e.g. bare JPG without .jgw) instead of letting gdalwarp die
+            # later with "no affine transformation and no GCPs".
+            validate_georeferencing(src_path)
+
             update_job("running", "Reading metadata...")
             meta = extract_metadata(src_path)
             logging.info("Metadata: %s", meta)
@@ -416,26 +555,34 @@ def main():
             update_job("running", f"Converting to COG ({size_mb:.0f} MB)...")
             publish_status("running", f"Converting to COG ({size_mb:.0f} MB)...")
             cog_gcs_dest = f"users/{CLERK_ID}/cogs/{IMAGE_ID}.tif"
-            convert_to_cog(src_path, cog_path)
+            convert_to_cog(src_path, cog_path, target_resolution_m=TARGET_RES_M)
             logging.info("COG conversion complete, uploading...")
 
+            cog_filesize = os.path.getsize(cog_path)
             upload_to_gcs(cog_path, cog_gcs_dest)
             logging.info("COG uploaded to %s", cog_gcs_dest)
 
             update_job("running", "Generating thumbnail...")
             generate_thumbnail(cog_path, thumb_path)
+            thumbnail_filesize = os.path.getsize(thumb_path)
             upload_to_gcs(thumb_path, f"users/{CLERK_ID}/thumbnails/{IMAGE_ID}.jpg")
             logging.info("Thumbnail uploaded")
 
             update_job("running", "Generating display COG...")
             display_path = os.path.join(tmpdir, "display.tif")
             has_display = generate_display_cog(cog_path, display_path)
+            display_cog_filesize = 0
             if has_display:
+                display_cog_filesize = os.path.getsize(display_path)
                 upload_to_gcs(display_path, f"users/{CLERK_ID}/cogs_display/{IMAGE_ID}.tif")
                 logging.info("Display COG uploaded")
             else:
                 logging.info("Display COG skipped (unsupported band/dtype or translate failed)")
 
+            # Storage quota (get_quota_status in apps/api/database.py) sums
+            # these alongside the original upload's own filesize — without
+            # them, the COG/thumbnail/display artifacts every ingest
+            # generates would occupy real GCS space for free, off the books.
             bbox = meta.get("bbox", {})
             update_image(
                 status="ready",
@@ -444,12 +591,14 @@ def main():
                 pixel_size_x=meta["pixel_size_x"],
                 pixel_size_y=meta["pixel_size_y"],
                 area_ha=meta["area_ha"],
-                geoserver_layer=None,
                 bbox_minx=bbox.get("minx"),
                 bbox_miny=bbox.get("miny"),
                 bbox_maxx=bbox.get("maxx"),
                 bbox_maxy=bbox.get("maxy"),
                 has_display_cog=has_display,
+                cog_filesize=cog_filesize,
+                thumbnail_filesize=thumbnail_filesize,
+                display_cog_filesize=display_cog_filesize,
             )
 
             update_job("done", "Ingest complete")
@@ -457,11 +606,12 @@ def main():
             logging.info("Ingest complete for job %s", JOB_ID)
 
         except Exception as e:
-            msg = str(e)
-            logging.error("Ingest failed for job %s: %s", JOB_ID, msg, exc_info=True)
+            raw = str(e)
+            msg = friendly_ingest_error(e)
+            logging.error("Ingest failed for job %s: %s | user msg: %s", JOB_ID, raw, msg, exc_info=True)
             update_job("failed", msg)
             publish_status("failed", msg)
-            update_image(status="failed")
+            update_image(status="failed", error_message=msg, error_detail=raw[:4000])
             raise SystemExit(1)
 
 

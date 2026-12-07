@@ -37,5 +37,13 @@ changes back up.
 ./models/sync_weights.sh push 001_conteo_copas   # local 02_weights/ -> GCS
 ```
 
+**Naming convention (since 2026-11-04):** every `02_weights/` uses exactly the names
+production loads from GCS — `weights.h5` (or `weights.pth`), `means.npy`, `stds.npy`.
+`sync_weights.sh` only syncs those names (non-recursive), so `02_weights/_old/<date>/`,
+training CSVs, and GCS-side `sample_image_*` / `backup_*` are never touched. The original
+training-server filename, training date and md5s live in each `model.json`
+(`source_server_path`, `trained_at`, `weights_md5`). After a push, restart
+`timbermap-ml-worker`: it caches loaded weights in memory per `model_id`.
+
 Sample images (`03_sample_images/`) stay in git — they're normal web-sized images, not
 worth the extra indirection.

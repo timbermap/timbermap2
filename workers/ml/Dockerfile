@@ -36,7 +36,14 @@ RUN pip install --no-cache-dir \
     python-dotenv \
     google-cloud-storage \
     fastapi \
-    uvicorn
+    uvicorn \
+    sqlalchemy \
+    geoalchemy2
+
+# CPU-only torch, separate index — Automatic Stand Delineation's U-Net
+# (stand_delineation_pipeline.py). Own install step: the PyTorch CPU wheel
+# index doesn't host the packages above, so it can't share one invocation.
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
 COPY . .
 

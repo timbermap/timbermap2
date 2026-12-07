@@ -1,6 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
 import { useUser } from '@clerk/nextjs'
+import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 
 interface CatalogModel {
@@ -17,19 +18,24 @@ interface CatalogModel {
   sample_image_url: string | null
   required_gsd_cm: number | null
   image_type_note: string | null
+  product_card: { value_prop?: string } | null
 }
 
 const PIPELINE_LABELS: Record<string, string> = {
-  gap_detection:  'Vegetation analysis',
-  blob_detection: 'Object detection',
-  hough_lines:    'Line detection',
-  zonal_grid:     'Grid analysis',
+  landcover_segmentation: 'Environment segmentation',
+  stand_delineation:      'Automatic stand delineation',
+  vegetation_gaps:        'Vegetation coverage & gaps',
+  crop_rows:              'Crop row & gap analysis',
+  change_detection:       'Change detection',
+  blob_detection:         'Object detection',
+  hough_lines:            'Line detection',
 }
 const OUTPUT_LABELS: Record<string, string> = {
-  raster_cog: 'Raster COG',
-  geojson:    'GeoJSON',
-  shapefile:  'Shapefile',
-  csv:        'CSV',
+  raster_cog:   'Raster COG',
+  geojson:      'GeoJSON',
+  shapefile:    'Shapefile',
+  csv:          'CSV',
+  vector_tiles: 'Vector tiles',
 }
 
 // ── Icons ────────────────────────────────────────────────────────────────────
@@ -80,8 +86,8 @@ function UpgradeModal({ model, onClose, onDone }: {
         <button onClick={onClose} className="cursor-pointer absolute top-4 right-4 text-gray-400 hover:text-gray-600 text-lg leading-none">✕</button>
         {sent ? (
           <div className="text-center py-6">
-            <div className="w-12 h-12 rounded-full bg-[#EEF7F6] flex items-center justify-center mx-auto mb-3">
-              <svg className="w-6 h-6 text-[#3D7A72]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+            <div className="w-12 h-12 rounded-full bg-[#F4F6F1] flex items-center justify-center mx-auto mb-3">
+              <svg className="w-6 h-6 text-[#4B6355]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7"/>
               </svg>
             </div>
@@ -90,18 +96,18 @@ function UpgradeModal({ model, onClose, onDone }: {
           </div>
         ) : (
           <>
-            <p className="text-xs font-semibold text-[#6AA8A0] uppercase tracking-wide mb-1">Upgrade request</p>
+            <p className="text-xs font-semibold text-[#8FAE96] uppercase tracking-wide mb-1">Upgrade request</p>
             <h3 className="font-semibold text-gray-900 text-lg mb-1">{model.name}</h3>
             <p className="text-sm text-gray-500 mb-4">{model.description}</p>
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
                 <label className="text-xs font-semibold text-gray-500 uppercase tracking-wide block mb-1.5">Tell us about your operation</label>
                 <textarea rows={4} required value={msg} onChange={e => setMsg(e.target.value)}
-                  className="w-full border border-gray-200 rounded-xl px-3 py-2.5 text-sm text-gray-800 resize-none focus:outline-none focus:border-[#6AA8A0] focus:ring-1 focus:ring-[#6AA8A0]"
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2.5 text-sm text-gray-800 resize-none focus:outline-none focus:border-[#8FAE96] focus:ring-1 focus:ring-[#8FAE96]"
                   placeholder="Plantation type, area size, imagery you have..."/>
               </div>
               <button type="submit" disabled={sending}
-                className="cursor-pointer w-full bg-[#3D7A72] hover:bg-[#2A5750] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors disabled:opacity-50">
+                className="cursor-pointer w-full bg-[#4B6355] hover:bg-[#405448] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors disabled:opacity-50">
                 {sending ? 'Sending...' : 'Send request →'}
               </button>
             </form>
@@ -137,8 +143,8 @@ function ContactModal({ onClose }: { onClose: () => void }) {
         <button onClick={onClose} className="cursor-pointer absolute top-4 right-4 text-gray-400 hover:text-gray-600 text-lg leading-none">✕</button>
         {sent ? (
           <div className="text-center py-6">
-            <div className="w-12 h-12 rounded-full bg-[#EEF7F6] flex items-center justify-center mx-auto mb-3">
-              <svg className="w-6 h-6 text-[#3D7A72]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+            <div className="w-12 h-12 rounded-full bg-[#F4F6F1] flex items-center justify-center mx-auto mb-3">
+              <svg className="w-6 h-6 text-[#4B6355]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7"/>
               </svg>
             </div>
@@ -147,18 +153,18 @@ function ContactModal({ onClose }: { onClose: () => void }) {
           </div>
         ) : (
           <>
-            <p className="text-xs font-semibold text-[#6AA8A0] uppercase tracking-wide mb-1">Custom model inquiry</p>
+            <p className="text-xs font-semibold text-[#8FAE96] uppercase tracking-wide mb-1">Custom model inquiry</p>
             <h3 className="font-semibold text-gray-900 text-lg mb-1">Contact us</h3>
             <p className="text-sm text-gray-500 mb-4">Tell us about your operation and what you need. We'll get back to you shortly.</p>
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
                 <label className="text-xs font-semibold text-gray-500 uppercase tracking-wide block mb-1.5">Your message</label>
                 <textarea rows={4} required value={msg} onChange={e => setMsg(e.target.value)}
-                  className="w-full border border-gray-200 rounded-xl px-3 py-2.5 text-sm text-gray-800 resize-none focus:outline-none focus:border-[#6AA8A0] focus:ring-1 focus:ring-[#6AA8A0]"
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2.5 text-sm text-gray-800 resize-none focus:outline-none focus:border-[#8FAE96] focus:ring-1 focus:ring-[#8FAE96]"
                   placeholder="Species, resolution, area size, what you're trying to detect..."/>
               </div>
               <button type="submit" disabled={sending}
-                className="cursor-pointer w-full bg-[#3D7A72] hover:bg-[#2A5750] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors disabled:opacity-50">
+                className="cursor-pointer w-full bg-[#4B6355] hover:bg-[#405448] text-white font-semibold text-sm py-2.5 rounded-xl transition-colors disabled:opacity-50">
                 {sending ? 'Sending...' : 'Send message →'}
               </button>
             </form>
@@ -182,25 +188,25 @@ function ModelCard({
   toggling: boolean
 }) {
   const tierBadge = model.is_free ? (
-    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#2A5750] text-[11px] font-bold px-2 py-0.5 rounded-full border border-[#A0CECC]/50 shadow-sm">
-      <span className="w-1.5 h-1.5 rounded-full bg-[#3D7A72] inline-block"/>Free
+    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#405448] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#D8E3D2]/50 shadow-sm">
+      <span className="w-1.5 h-1.5 rounded-full bg-[#4B6355] inline-block"/>Free
     </span>
   ) : (
-    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#96814A] text-[11px] font-bold px-2 py-0.5 rounded-full border border-[#E6D9AE] shadow-sm">
+    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#96814A] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#E6D9AE] shadow-sm">
       <span className="w-1.5 h-1.5 rounded-full bg-[#C9AD6C] inline-block"/>Pro
     </span>
   )
 
   const statusBadge = model.has_access ? (
-    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#3D7A72] text-[11px] font-bold px-2 py-0.5 rounded-full border border-[#A0CECC]/50 shadow-sm">
-      <span className="w-1.5 h-1.5 rounded-full bg-[#3D7A72] inline-block"/>Active
+    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#4B6355] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#D8E3D2]/50 shadow-sm">
+      <span className="w-1.5 h-1.5 rounded-full bg-[#4B6355] inline-block"/>Active
     </span>
   ) : model.upgrade_requested ? (
-    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#96814A] text-[11px] font-bold px-2 py-0.5 rounded-full border border-[#E6D9AE] shadow-sm">
+    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-[#96814A] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#E6D9AE] shadow-sm">
       <span className="w-1.5 h-1.5 rounded-full bg-[#C9AD6C] inline-block"/>Pending
     </span>
   ) : (
-    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-gray-400 text-[11px] font-bold px-2 py-0.5 rounded-full border border-gray-200 shadow-sm">
+    <span className="inline-flex items-center gap-1 bg-white/90 backdrop-blur text-gray-400 text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-gray-200 shadow-sm">
       <span className="w-1.5 h-1.5 rounded-full bg-gray-300 inline-block"/>Inactive
     </span>
   )
@@ -210,10 +216,10 @@ function ModelCard({
       onClick={onToggleVisibility}
       disabled={toggling}
       title={model.is_visible ? 'Hide from models' : 'Show in models'}
-      className={`cursor-pointer inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors disabled:opacity-50 whitespace-nowrap ${
+      className={`cursor-pointer inline-flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-lg border transition-colors disabled:opacity-50 whitespace-nowrap ${
         model.is_visible
           ? 'border-gray-200 text-gray-500 hover:bg-gray-50'
-          : 'border-[#A0CECC] text-[#3D7A72] bg-[#EEF7F6] hover:bg-[#D6EEED]'
+          : 'border-[#D8E3D2] text-[#4B6355] bg-[#F4F6F1] hover:bg-[#C9DCC3]'
       }`}>
       {toggling ? '...' : model.is_visible ? <><EyeSlashIcon />Hide</> : <><EyeIcon />Show</>}
     </button>
@@ -221,7 +227,7 @@ function ModelCard({
     <button
       onClick={onActivate}
       disabled={activating}
-      className="cursor-pointer inline-flex items-center gap-1.5 bg-[#3D7A72] hover:bg-[#2A5750] text-white text-xs font-semibold px-3.5 py-1.5 rounded-lg transition-colors disabled:opacity-50 shadow-sm whitespace-nowrap">
+      className="cursor-pointer inline-flex items-center gap-1 bg-[#4B6355] hover:bg-[#405448] text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg transition-colors disabled:opacity-50 shadow-sm whitespace-nowrap">
       {activating ? (
         <><svg className="animate-spin w-3.5 h-3.5" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>Activating...</>
       ) : (
@@ -236,7 +242,7 @@ function ModelCard({
   ) : (
     <button
       onClick={onRequestUpgrade}
-      className="cursor-pointer inline-flex items-center gap-1.5 border border-[#3D7A72] text-[#3D7A72] hover:bg-[#EEF7F6] text-xs font-semibold px-3.5 py-1.5 rounded-lg transition-colors whitespace-nowrap">
+      className="cursor-pointer inline-flex items-center gap-1 border border-[#4B6355] text-[#4B6355] hover:bg-[#F4F6F1] text-[11px] font-semibold px-2.5 py-1 rounded-lg transition-colors whitespace-nowrap">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5">
         <path fillRule="evenodd" d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.449 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401Z" clipRule="evenodd"/>
       </svg>
@@ -248,7 +254,7 @@ function ModelCard({
 
   return (
     <div className={`rounded-2xl border bg-white overflow-hidden flex flex-col transition-all hover:shadow-md hover:-translate-y-0.5 ${
-      model.has_access ? 'border-[#A0CECC]/60' : 'border-gray-100'
+      model.has_access ? 'border-[#D8E3D2]/60' : 'border-gray-100'
     } ${!model.is_visible && model.has_access ? 'opacity-60' : ''}`}>
 
       {/* Thumbnail */}
@@ -270,28 +276,28 @@ function ModelCard({
       </Link>
 
       {/* Body */}
-      <div className="p-4 flex flex-col gap-2 flex-1">
+      <div className="p-3 flex flex-col gap-1.5 flex-1">
         <div>
           <Link href={`/models/${model.slug}`}
-            className="font-semibold text-[#1A2624] text-sm hover:text-[#3D7A72] hover:underline block">
+            className="font-semibold text-[#223027] text-[13px] leading-snug hover:text-[#4B6355] hover:underline block">
             {model.name}
           </Link>
-          <p className="text-[11px] text-[#6AA8A0] font-semibold uppercase tracking-wide -mt-0.5">
+          <p className="text-[10px] text-[#8FAE96] font-semibold uppercase tracking-wide -mt-0.5">
             {PIPELINE_LABELS[model.pipeline_type] || model.pipeline_type}
           </p>
         </div>
-        <p className="text-xs text-gray-500 leading-relaxed line-clamp-2 flex-1">{model.description}</p>
+        <p className="text-[11px] text-gray-500 leading-relaxed line-clamp-2 flex-1">{model.product_card?.value_prop || model.description}</p>
         {model.output_types && model.output_types.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1">
             {model.output_types.map((t, i) => (
-              <span key={`${t}-${i}`} className="text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 font-mono">
+              <span key={`${t}-${i}`} className="text-[9px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 font-mono">
                 {OUTPUT_LABELS[t] || t}
               </span>
             ))}
           </div>
         )}
-        <div className="flex items-center justify-between pt-2.5 mt-auto border-t border-gray-50">
-          <span className="text-[11px] text-gray-400 truncate">
+        <div className="flex items-center justify-between gap-1.5 flex-wrap pt-2 mt-auto border-t border-gray-50">
+          <span className="text-[10px] text-gray-400 truncate">
             {model.required_gsd_cm ? `${model.required_gsd_cm}cm/px GSD` : model.image_type_note || ' '}
           </span>
           {action}
@@ -306,6 +312,7 @@ const API = process.env.NEXT_PUBLIC_API_URL || 'https://timbermap-api-tjrp7tcqaa
 // ── Page ─────────────────────────────────────────────────────────────────────
 export default function CatalogPage() {
   const { user } = useUser()
+  const router = useRouter()
   const [models, setModels] = useState<CatalogModel[]>([])
   const [loading, setLoading] = useState(true)
   const [activating, setActivating] = useState<string | null>(null)
@@ -315,14 +322,24 @@ export default function CatalogPage() {
   const [search, setSearch] = useState('')
   const [tier, setTier] = useState<'all' | 'free' | 'pro'>('all')
   const [accountPlan, setAccountPlan] = useState<string | null>(null)
+  const [orgRole, setOrgRole] = useState<string | null | undefined>(undefined)
 
   useEffect(() => {
     if (!user) return
     fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } })
       .then(r => r.ok ? r.json() : null)
-      .then(d => { if (d?.account_plan) setAccountPlan(d.account_plan) })
-      .catch(() => {})
+      .then(d => {
+        if (d?.account_plan) setAccountPlan(d.account_plan)
+        setOrgRole(d?.org_role ?? null)
+      })
+      .catch(() => setOrgRole(null))
   }, [user])
+
+  // Invited team members only get the models their admin explicitly grants
+  // them from the Team page — no self-service browsing/requesting here.
+  useEffect(() => {
+    if (orgRole === 'member') router.replace('/dashboard')
+  }, [orgRole, router])
 
   async function load() {
     if (!user) return
@@ -359,9 +376,9 @@ export default function CatalogPage() {
     } finally { setToggling(null) }
   }
 
-  if (loading) return (
+  if (loading || orgRole === undefined || orgRole === 'member') return (
     <div className="flex items-center justify-center h-64">
-      <div className="w-6 h-6 border-2 border-[#3D7A72] border-t-transparent rounded-full animate-spin"/>
+      <div className="w-6 h-6 border-2 border-[#4B6355] border-t-transparent rounded-full animate-spin"/>
     </div>
   )
 
@@ -392,12 +409,12 @@ export default function CatalogPage() {
       {/* Header */}
       <div className="flex items-start justify-between mb-5">
         <div>
-          <p className="text-xs font-medium tracking-widest uppercase text-[#6AA8A0] mb-1">AI Models</p>
+          <p className="text-xs font-medium tracking-widest uppercase text-[#8FAE96] mb-1">AI Models</p>
           <h1 className="text-2xl font-semibold text-[#1C1C1C]">Model catalog</h1>
           <p className="text-gray-400 mt-1 text-sm">Activate free models instantly · Request access to Pro models</p>
         </div>
         <Link href="/dashboard/models"
-          className="flex items-center gap-2 bg-[#EEF7F6] hover:bg-[#D6EEED] text-[#3D7A72] font-medium text-sm px-3.5 py-2 rounded-xl transition-colors border border-[#A0CECC]/50 flex-shrink-0 cursor-pointer">
+          className="flex items-center gap-2 bg-[#F4F6F1] hover:bg-[#C9DCC3] text-[#4B6355] font-medium text-sm px-3.5 py-2 rounded-xl transition-colors border border-[#D8E3D2]/50 flex-shrink-0 cursor-pointer">
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
             <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7"/>
           </svg>
@@ -417,7 +434,7 @@ export default function CatalogPage() {
             placeholder="Search models by name, type or description..."
             value={search}
             onChange={e => setSearch(e.target.value)}
-            className="w-full pl-10 pr-10 py-2.5 border border-gray-200 rounded-xl text-sm text-gray-700 bg-white focus:outline-none focus:border-[#6AA8A0] focus:ring-2 focus:ring-[#6AA8A0]/10 transition-all placeholder-gray-400"
+            className="w-full pl-10 pr-10 py-2.5 border border-gray-200 rounded-xl text-sm text-gray-700 bg-white focus:outline-none focus:border-[#8FAE96] focus:ring-2 focus:ring-[#8FAE96]/10 transition-all placeholder-gray-400"
           />
           {search && (
             <button onClick={() => setSearch('')}
@@ -436,7 +453,7 @@ export default function CatalogPage() {
           ] as const).map(f => (
             <button key={f.key} onClick={() => setTier(f.key)}
               className={`cursor-pointer px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                tier === f.key ? 'bg-[#3D7A72] text-white' : 'text-gray-500 hover:bg-gray-50'
+                tier === f.key ? 'bg-[#4B6355] text-white' : 'text-gray-500 hover:bg-gray-50'
               }`}>
               {f.label}
             </button>
@@ -448,7 +465,7 @@ export default function CatalogPage() {
       {q && pro.length === 0 && free.length === 0 && (
         <div className="bg-white rounded-2xl border border-dashed border-gray-200 px-6 py-12 text-center mb-4">
           <p className="text-gray-400 text-sm">No models match <span className="font-medium text-gray-600">&quot;{search}&quot;</span></p>
-          <button onClick={() => setSearch('')} className="cursor-pointer text-xs text-[#3D7A72] hover:underline mt-2 font-medium">Clear search</button>
+          <button onClick={() => setSearch('')} className="cursor-pointer text-xs text-[#4B6355] hover:underline mt-2 font-medium">Clear search</button>
         </div>
       )}
 
@@ -464,7 +481,7 @@ export default function CatalogPage() {
                 <span className="text-xs text-gray-400 font-medium">Advanced models</span>
               </div>
               {proActive > 0 && (
-                <span className="text-xs text-[#3D7A72] font-medium bg-[#EEF7F6] px-2 py-0.5 rounded-full">
+                <span className="text-xs text-[#4B6355] font-medium bg-[#F4F6F1] px-2 py-0.5 rounded-full">
                   {proActive} active
                 </span>
               )}
@@ -476,7 +493,7 @@ export default function CatalogPage() {
                 <p className="text-gray-400 text-sm">No pro models available yet.</p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
                 {pro.map(m => (
                   <ModelCard
                     key={m.id}
@@ -497,14 +514,14 @@ export default function CatalogPage() {
           <div key="free">
             <div className="flex items-center gap-3 mb-3">
               <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-[#EEF7F6] text-[#2A5750] border border-[#A0CECC]/50">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#3D7A72] inline-block"/>
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-[#F4F6F1] text-[#405448] border border-[#D8E3D2]/50">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#4B6355] inline-block"/>
                   Free
                 </span>
                 <span className="text-xs text-gray-400 font-medium">All plans</span>
               </div>
               {freeActive > 0 && (
-                <span className="text-xs text-[#3D7A72] font-medium bg-[#EEF7F6] px-2 py-0.5 rounded-full">
+                <span className="text-xs text-[#4B6355] font-medium bg-[#F4F6F1] px-2 py-0.5 rounded-full">
                   {freeActive} active
                 </span>
               )}
@@ -516,7 +533,7 @@ export default function CatalogPage() {
                 <p className="text-gray-400 text-sm">No free models available yet.</p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
                 {free.map(m => (
                   <ModelCard
                     key={m.id}
@@ -536,13 +553,13 @@ export default function CatalogPage() {
         // Basic accounts see free models first (what they can actually use);
         // Pro/Custom see their paid models first.
         const ordered = accountPlan === 'basic' ? [freeSection, proSection] : [proSection, freeSection]
-        return <div className="space-y-8">{ordered}</div>
+        return <div className="space-y-16">{ordered}</div>
       })()}
 
       {/* Custom model CTA */}
-      <div className="mt-8 p-5 rounded-2xl border border-dashed border-[#A0CECC] bg-[#F4F9F9] flex items-center justify-between gap-4">
+      <div className="mt-8 p-5 rounded-2xl border border-dashed border-[#D8E3D2] bg-[#F4F9F9] flex items-center justify-between gap-4">
         <div>
-          <p className="text-sm font-semibold text-[#1A2624] mb-0.5">Need a custom model?</p>
+          <p className="text-sm font-semibold text-[#223027] mb-0.5">Need a custom model?</p>
           <p className="text-sm text-gray-500">We build models tailored to your species, resolution, and operation.</p>
         </div>
         <button
