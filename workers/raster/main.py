@@ -19,6 +19,8 @@ from google.cloud import storage, pubsub_v1
 import psycopg2
 import psycopg2.extras
 
+from ingest_errors import friendly_ingest_error, validate_georeferencing
+
 load_dotenv()
 
 app = FastAPI(title="Timbermap Raster Worker")
@@ -51,7 +53,28 @@ def get_conn():
     )
 
 
+_jobs_updated_at_ensured = False
+
+def ensure_jobs_updated_at_column():
+    """updated_at is a heartbeat, not a created/started timestamp — every
+    progress write (update_job, below) bumps it. Lets fail_stale_running_jobs
+    key off silence duration instead of total runtime, so a job that's still
+    actively reporting progress is never killed no matter how long it's been
+    running, while a genuinely dead one (no write in 30min) is caught fast."""
+    global _jobs_updated_at_ensured
+    if _jobs_updated_at_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS updated_at timestamptz")
+    conn.commit()
+    cur.close()
+    conn.close()
+    _jobs_updated_at_ensured = True
+
+
 def update_job(job_id: str, status: str, message: str):
+    ensure_jobs_updated_at_column()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
@@ -60,7 +83,8 @@ def update_job(job_id: str, status: str, message: str):
         SET status      = %s,
             message     = %s,
             started_at  = CASE WHEN status = 'queued' THEN NOW() ELSE started_at END,
-            finished_at = CASE WHEN %s IN ('done','failed') THEN NOW() ELSE NULL END
+            finished_at = CASE WHEN %s IN ('done','failed') THEN NOW() ELSE NULL END,
+            updated_at  = NOW()
         WHERE id = %s
         """,
         (status, message, status, job_id),
@@ -68,6 +92,23 @@ def update_job(job_id: str, status: str, message: str):
     conn.commit()
     cur.close()
     conn.close()
+
+
+def get_image_name(image_id: str) -> str:
+    """Filename stem (no extension) — used to prefix output labels/filenames
+    so a client with several jobs running can tell which output belongs to
+    which image, instead of a generic label repeated across every job."""
+    try:
+        conn = get_conn()
+        cur  = conn.cursor()
+        cur.execute("SELECT filename FROM images WHERE id = %s", (image_id,))
+        row  = cur.fetchone()
+        cur.close(); conn.close()
+        if row and row["filename"]:
+            return row["filename"].rsplit(".", 1)[0]
+    except Exception:
+        pass
+    return "output"
 
 
 def is_cancelled(job_id: str) -> bool:
@@ -80,6 +121,54 @@ def is_cancelled(job_id: str) -> bool:
         return bool(row and row["status"] == "cancelled")
     except Exception:
         return False
+
+
+def get_job_status(job_id: str) -> Optional[str]:
+    conn = get_conn()
+    cur  = conn.cursor()
+    cur.execute("SELECT status FROM jobs WHERE id = %s", (job_id,))
+    row  = cur.fetchone()
+    cur.close(); conn.close()
+    return row["status"] if row else None
+
+
+# Cloud Tasks retries a dispatch it considers timed out (dispatch_deadline,
+# see enqueue_raster_analysis) even if this worker is still processing it —
+# with max-instances=3 that retry can land on a second instance and run the
+# same job concurrently. If a job instead dies without ever reaching the
+# except block (OOM, container killed), it's left in "running" forever with
+# no explanation. This sweeps both cases: called once at the top of each
+# /analyze/* handler, before that request's own idempotency check. Keyed off
+# silence (no progress update via update_job), not total runtime, so a job
+# that's still actively reporting progress is never killed no matter how
+# long it's been running — see ensure_jobs_updated_at_column.
+STALE_JOB_SILENCE_SECONDS = 1800
+
+def fail_stale_running_jobs(threshold_seconds: int = STALE_JOB_SILENCE_SECONDS):
+    ensure_jobs_updated_at_column()
+    message = (
+        f"Process stopped automatically after {threshold_seconds // 60} minutes "
+        f"with no progress update — likely a worker crash or restart. Try running it again."
+    )
+    try:
+        conn = get_conn()
+        cur  = conn.cursor()
+        cur.execute("""
+            UPDATE jobs j SET status = 'failed', message = %s, finished_at = now(), updated_at = now()
+            WHERE j.status = 'running'
+              AND COALESCE(j.updated_at, j.started_at) < now() - (%s || ' seconds')::interval
+              AND (
+                    j.type = 'raster_transform'
+                    OR EXISTS (
+                        SELECT 1 FROM models m
+                        WHERE m.id = j.model_id AND m.type = 'raster' AND j.type = 'ml_inference'
+                    )
+                  )
+        """, (message, threshold_seconds))
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        logging.error("fail_stale_running_jobs failed: %s", e)
 
 
 def update_job_summary(job_id: str, summary: dict):
@@ -103,6 +192,34 @@ def update_image(image_id: str, **kwargs):
     conn.commit()
     cur.close()
     conn.close()
+
+
+_image_error_columns_ensured = False
+
+def mark_image_failed(image_id: str, exc) -> str:
+    """Marks the image failed with a client-facing message (returned) and
+    keeps the raw error in error_detail for admins."""
+    global _image_error_columns_ensured
+    raw = str(exc)
+    msg = friendly_ingest_error(exc)
+    try:
+        if not _image_error_columns_ensured:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute("""
+                ALTER TABLE images
+                    ADD COLUMN IF NOT EXISTS error_message text,
+                    ADD COLUMN IF NOT EXISTS error_detail text
+            """)
+            conn.commit()
+            cur.close()
+            conn.close()
+            _image_error_columns_ensured = True
+        update_image(image_id, status="failed", error_message=msg, error_detail=raw[:4000])
+    except Exception as e:
+        logging.warning("Could not store error text for image %s: %s", image_id, e)
+        update_image(image_id, status="failed")
+    return msg
 
 
 # ── Pub/Sub ───────────────────────────────────────────────────────────────────
@@ -135,8 +252,19 @@ def download_from_gcs(gcs_path: str, local_path: str):
     blob.download_to_filename(local_path)
 
 
-def upload_to_gcs(local_path: str, gcs_path: str):
-    storage.Client().bucket(GCS_BUCKET).blob(gcs_path).upload_from_filename(local_path)
+def upload_to_gcs(local_path: str, gcs_path: str, cache_seconds: int = None):
+    """cache_seconds sets Cache-Control on the object — worth it for
+    map-viewed COGs/thumbnails, which the maplibre-cog-protocol reads via
+    HTTP range requests: without it GCS serves signed-URL objects as
+    'private, max-age=0', so the browser re-fetches the same byte ranges
+    from scratch on every pan back to an already-viewed area or page
+    reload. 'public' is safe here even though these are private objects —
+    the signed URL's embedded signature is the actual access control, the
+    same way a cache key already gates a CDN-fronted signed URL elsewhere."""
+    blob = storage.Client().bucket(GCS_BUCKET).blob(gcs_path)
+    if cache_seconds:
+        blob.cache_control = f"public, max-age={cache_seconds}"
+    blob.upload_from_filename(local_path)
 
 
 def vsigs_path(gcs_path: str) -> str:
@@ -146,6 +274,34 @@ def vsigs_path(gcs_path: str) -> str:
 
 # ── Raster processing ─────────────────────────────────────────────────────────
 
+def _is_empty_band(ds, band_index: int) -> bool:
+    """True if a band is alpha-tagged or has no real data (constant value) —
+    covers RGBA exports where band 4 is a transparency mask, and rasters
+    with an unused all-zero/placeholder trailing band."""
+    from osgeo import gdal
+    band = ds.GetRasterBand(band_index)
+    if band.GetColorInterpretation() == gdal.GCI_AlphaBand:
+        return True
+    bmin, bmax, _mean, _std = band.GetStatistics(True, True)
+    return bmax <= bmin
+
+
+def _effective_band_count(tif_path: str) -> int:
+    """Real band count, excluding any trailing alpha/empty bands — a photo
+    exported as RGBA, or with an unused constant 4th band, should read as
+    3 bands, not 4."""
+    from osgeo import gdal
+    gdal.UseExceptions()
+    ds = gdal.Open(tif_path)
+    if ds is None:
+        return 0
+    count = ds.RasterCount
+    while count > 1 and _is_empty_band(ds, count):
+        count -= 1
+    ds = None
+    return count
+
+
 def extract_metadata(tif_path: str) -> dict:
     """Read metadata without loading pixel data into memory.
     Works with both local paths and /vsigs/ paths."""
@@ -153,7 +309,7 @@ def extract_metadata(tif_path: str) -> dict:
     from rasterio.warp import transform_bounds
     with rasterio.open(tif_path) as src:
         epsg      = src.crs.to_epsg() if src.crs else None
-        num_bands = src.count
+        num_bands = _effective_band_count(tif_path)
         pixel_x   = abs(src.transform.a)
         pixel_y   = abs(src.transform.e)
         width, height = src.width, src.height
@@ -256,19 +412,15 @@ def convert_to_cog(input_path: str, output_path: str, extra_warp_args: Optional[
         ),
     })
 
-    # Detect data bands — exclude alpha bands, keep all spectral bands
+    # Detect data bands — exclude alpha bands and any trailing band that's
+    # genuinely empty (e.g. an unused constant 4th band with no alpha tag)
     ds = gdal.Open(input_path)
     if ds is None:
         raise RuntimeError(f"Cannot open {input_path}")
-    nbands = ds.RasterCount
-    data_bands = [
-        i for i in range(1, nbands + 1)
-        if ds.GetRasterBand(i).GetColorInterpretation() != gdal.GCI_AlphaBand
-    ]
+    data_bands = list(range(1, ds.RasterCount + 1))
+    while len(data_bands) > 1 and _is_empty_band(ds, data_bands[-1]):
+        data_bands.pop()
     ds = None
-
-    if not data_bands:
-        data_bands = [1]  # fallback
 
     band_args = []
     for b in data_bands:
@@ -289,14 +441,22 @@ def convert_to_cog(input_path: str, output_path: str, extra_warp_args: Optional[
         "-co", "BLOCKXSIZE=512",
         "-co", "BLOCKYSIZE=512",
         "-co", "BIGTIFF=YES",
-        "-wm", "512",
+        "-wm", "2000",
         "-multi",
-        "--config", "GDAL_CACHEMAX", "256",
+        "--config", "GDAL_CACHEMAX", "1024",
     ] + (extra_warp_args or []) + band_args + [input_path, warped_path]
 
     r1 = subprocess.run(cmd_warp, capture_output=True, text=True, timeout=7200, env=gdal_env)
     if r1.returncode != 0:
-        raise RuntimeError(f"gdalwarp reproject failed: {r1.stderr[:500]}")
+        # A negative returncode means the process was killed by a signal
+        # (e.g. -9 = SIGKILL from an OOM kill) rather than exiting on its
+        # own — stderr is typically empty in that case since it never got a
+        # chance to write anything, so surface stdout too and call out the
+        # signal instead of leaving a blank, unusable message.
+        detail = f"stdout={r1.stdout[:300]} stderr={r1.stderr[:300]}"
+        if r1.returncode < 0:
+            detail = f"killed by signal {-r1.returncode} (likely out of memory) — {detail}"
+        raise RuntimeError(f"gdalwarp reproject failed (rc={r1.returncode}): {detail}")
 
     # Delete local source to free disk (skip for /vsigs/ — nothing to delete)
     if not is_vsigs and os.path.exists(input_path):
@@ -305,7 +465,7 @@ def convert_to_cog(input_path: str, output_path: str, extra_warp_args: Optional[
     # Step 2: build overviews externally (low RAM — sequential tile reads)
     cmd_addo = [
         "gdaladdo",
-        "--config", "GDAL_CACHEMAX", "256",
+        "--config", "GDAL_CACHEMAX", "1024",
         "--config", "COMPRESS_OVERVIEW", "DEFLATE",
         "-r", "nearest",
         warped_path,
@@ -315,7 +475,10 @@ def convert_to_cog(input_path: str, output_path: str, extra_warp_args: Optional[
     if r2.returncode != 0:
         if os.path.exists(warped_path):
             os.remove(warped_path)
-        raise RuntimeError(f"gdaladdo overviews failed: {r2.stderr[:500]}")
+        detail = f"stdout={r2.stdout[:300]} stderr={r2.stderr[:300]}"
+        if r2.returncode < 0:
+            detail = f"killed by signal {-r2.returncode} (likely out of memory) — {detail}"
+        raise RuntimeError(f"gdaladdo overviews failed (rc={r2.returncode}): {detail}")
 
     # Step 3: translate to COG reusing prebuilt overviews (no recompute = low RAM)
     cmd_cog = [
@@ -325,14 +488,17 @@ def convert_to_cog(input_path: str, output_path: str, extra_warp_args: Optional[
         "-co", "COMPRESS=DEFLATE",
         "-co", "OVERVIEWS=FORCE_USE_EXISTING",
         "-co", "BIGTIFF=YES",
-        "--config", "GDAL_CACHEMAX", "256",
+        "--config", "GDAL_CACHEMAX", "1024",
         warped_path, output_path,
     ]
     r3 = subprocess.run(cmd_cog, capture_output=True, text=True, timeout=7200, env=gdal_env)
     if os.path.exists(warped_path):
         os.remove(warped_path)
     if r3.returncode != 0:
-        raise RuntimeError(f"gdal_translate COG failed: {r3.stderr[:500]}")
+        detail = f"stdout={r3.stdout[:300]} stderr={r3.stderr[:300]}"
+        if r3.returncode < 0:
+            detail = f"killed by signal {-r3.returncode} (likely out of memory) — {detail}"
+        raise RuntimeError(f"gdal_translate COG failed (rc={r3.returncode}): {detail}")
 
 
 def generate_display_cog(cog_path: str, display_path: str) -> bool:
@@ -405,7 +571,7 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
         "-co", "COMPRESS=JPEG", "-co", "PHOTOMETRIC=RGB", "-co", "JPEG_QUALITY=82",
         "-co", "TILED=YES", "-co", "BLOCKXSIZE=256", "-co", "BLOCKYSIZE=256",
         "-co", "BIGTIFF=YES",
-        "--config", "GDAL_CACHEMAX", "256",
+        "--config", "GDAL_CACHEMAX", "1024",
         cog_path, display_path,
     ]
     r = subprocess.run(base_cmd, capture_output=True, text=True, timeout=3600, env=gdal_env)
@@ -418,7 +584,7 @@ def generate_display_cog(cog_path: str, display_path: str) -> bool:
         "--config", "COMPRESS_OVERVIEW", "JPEG",
         "--config", "PHOTOMETRIC_OVERVIEW", "RGB",
         "--config", "JPEG_QUALITY_OVERVIEW", "82",
-        "--config", "GDAL_CACHEMAX", "256",
+        "--config", "GDAL_CACHEMAX", "1024",
         "-r", "average",
         display_path, "2", "4", "8", "16", "32", "64", "128",
     ]
@@ -488,6 +654,72 @@ def health():
     return {"status": "ok", "service": "raster-worker"}
 
 
+# Mirrors ingest_job.py's own pre-flight check (28GB = safe /tmp budget on a
+# 32GB container, 1.5x factor for warped+overviews+COG intermediates).
+# SAFE_TARGET is what we downsample the *COG only* down to when asking the
+# client to confirm — comfortably under the cap, not right at the edge.
+INGEST_SIZE_HARD_CAP_GB   = 28
+INGEST_SIZE_SAFE_TARGET_GB = 22
+
+
+class CheckSizeRequest(BaseModel):
+    gcs_path: str
+
+
+@app.post("/check-size")
+def check_size(req: CheckSizeRequest):
+    """Header-only inspection (no download — reads via /vsigs/) so the
+    client can be asked to confirm a downsample *before* a heavy ingest is
+    triggered, instead of just rejecting oversized uploads outright. Only
+    ever affects the COG/thumbnail/display artifacts generated for map
+    viewing — the original upload is never touched, so nothing is lost for
+    any future GSD-sensitive processing that reads the original directly
+    (see hough_lines.py, which already does this)."""
+    import math
+    import rasterio
+    path = vsigs_path(req.gcs_path)
+    try:
+        with rasterio.open(path) as src:
+            w, h = src.width, src.height
+            nbands = src.count
+            dtype_size = src.dtypes[0]
+            bytes_per_px = int(dtype_size[4:]) // 8 if dtype_size.startswith(("uint", "int")) else 4
+            pixel_x = abs(src.transform.a)
+            is_geographic = src.crs.is_geographic if src.crs else False
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Could not read source file: {e}")
+
+    uncompressed_gb   = w * h * nbands * bytes_per_px / 1e9
+    estimated_disk_gb = round(uncompressed_gb * 1.5, 1)
+    needs_downsample  = estimated_disk_gb > INGEST_SIZE_HARD_CAP_GB
+
+    # Native ground resolution in metres — degrees have no fixed ground
+    # size, so approximate at the equator (111320 m/deg); good enough for
+    # the go/no-go + suggested-target estimate here, not a survey figure.
+    native_res_m = pixel_x * 111320 if is_geographic else pixel_x
+
+    result = {
+        "width": w, "height": h, "bands": nbands,
+        "uncompressed_gb": round(uncompressed_gb, 1),
+        "estimated_disk_gb": estimated_disk_gb,
+        "needs_downsample": needs_downsample,
+        "native_gsd_cm": round(native_res_m * 100, 2),
+        "target_resolution_m": None,
+    }
+
+    if needs_downsample:
+        # Shrink linearly (area scales with the square) down to a safe
+        # target, then express that ground resolution in EPSG:3857 metres —
+        # the same Mercator-lat correction convert_to_cog itself applies
+        # when it warps to 3857, so this is the exact -tr value it needs.
+        scale = (INGEST_SIZE_SAFE_TARGET_GB / estimated_disk_gb) ** 0.5
+        target_res_m = native_res_m / scale
+        lat = _mercator_center_lat(path)
+        result["target_resolution_m"] = round(target_res_m / math.cos(math.radians(lat)), 4)
+
+    return result
+
+
 def _do_ingest(job: IngestJob):
     """Background processing — runs after Cloud Tasks already got its 200.
     Reads directly from GCS via /vsigs/ — no download needed."""
@@ -514,6 +746,7 @@ def _do_ingest(job: IngestJob):
             publish_status(job.job_id, "running", f"Downloading ({size_mb:.0f} MB)...")
             src_path = os.path.join(tmpdir, job.filename)
             download_from_gcs(job.gcs_path, src_path)
+            validate_georeferencing(src_path)
 
             if is_cancelled(job.job_id): return
             update_job(job.job_id, "running", "Reading metadata...")
@@ -524,18 +757,18 @@ def _do_ingest(job: IngestJob):
             publish_status(job.job_id, "running", f"Converting to COG ({size_mb:.0f} MB)...")
             cog_gcs_dest = f"users/{job.clerk_id}/cogs/{job.image_id}.tif"
             convert_to_cog(src_path, cog_path)
-            upload_to_gcs(cog_path, cog_gcs_dest)
+            upload_to_gcs(cog_path, cog_gcs_dest, cache_seconds=3600)
 
             # Thumbnail from local COG (has overviews) — always fast
             update_job(job.job_id, "running", "Generating thumbnail...")
             generate_thumbnail(cog_path if os.path.exists(cog_path) else src_path, thumb_path)
-            upload_to_gcs(thumb_path, f"users/{job.clerk_id}/thumbnails/{job.image_id}.jpg")
+            upload_to_gcs(thumb_path, f"users/{job.clerk_id}/thumbnails/{job.image_id}.jpg", cache_seconds=3600)
 
             # Lightweight display COG for map viewing — non-fatal if skipped
             display_path = os.path.join(tmpdir, "display.tif")
             has_display = generate_display_cog(cog_path, display_path)
             if has_display:
-                upload_to_gcs(display_path, f"users/{job.clerk_id}/cogs_display/{job.image_id}.tif")
+                upload_to_gcs(display_path, f"users/{job.clerk_id}/cogs_display/{job.image_id}.tif", cache_seconds=3600)
 
             bbox = meta.get("bbox", {})
             update_image(
@@ -546,7 +779,6 @@ def _do_ingest(job: IngestJob):
                 pixel_size_x=meta["pixel_size_x"],
                 pixel_size_y=meta["pixel_size_y"],
                 area_ha=meta["area_ha"],
-                geoserver_layer=None,
                 bbox_minx=bbox.get("minx"),
                 bbox_miny=bbox.get("miny"),
                 bbox_maxx=bbox.get("maxx"),
@@ -558,11 +790,10 @@ def _do_ingest(job: IngestJob):
             publish_status(job.job_id, "done", "Ingest complete")
 
         except Exception as e:
-            msg = str(e)
-            logging.error("Ingest failed for job %s: %s", job.job_id, msg)
+            logging.error("Ingest failed for job %s: %s", job.job_id, e)
+            msg = mark_image_failed(job.image_id, e)
             update_job(job.job_id, "failed", msg)
             publish_status(job.job_id, "failed", msg)
-            update_image(job.image_id, status="failed")
 
 
 @app.post("/ingest")
@@ -631,13 +862,13 @@ def _do_transform(job: TransformJob):
             update_job(job.job_id, "running", "Converting to COG (EPSG:3857)...")
             cog_gcs_dest = f"users/{job.clerk_id}/cogs/{job.image_id}.tif"
             convert_to_cog(src_path, cog_path, extra_warp_args=extra_warp_args)
-            upload_to_gcs(cog_path, cog_gcs_dest)
+            upload_to_gcs(cog_path, cog_gcs_dest, cache_seconds=3600)
 
             # Lightweight display COG for map viewing — non-fatal if skipped
             display_path = os.path.join(tmpdir, "display.tif")
             has_display = generate_display_cog(cog_path, display_path)
             if has_display:
-                upload_to_gcs(display_path, f"users/{job.clerk_id}/cogs_display/{job.image_id}.tif")
+                upload_to_gcs(display_path, f"users/{job.clerk_id}/cogs_display/{job.image_id}.tif", cache_seconds=3600)
 
             meta_cog = extract_metadata(cog_path)
             bbox = meta_cog.get("bbox", {})
@@ -649,7 +880,6 @@ def _do_transform(job: TransformJob):
                 pixel_size_x=meta_warped["pixel_size_x"],
                 pixel_size_y=meta_warped["pixel_size_y"],
                 area_ha=meta_warped["area_ha"],
-                geoserver_layer=None,
                 bbox_minx=bbox.get("minx"),
                 bbox_miny=bbox.get("miny"),
                 bbox_maxx=bbox.get("maxx"),
@@ -677,12 +907,19 @@ async def transform_raster(job: TransformJob):
     sent (it only sees an idle instance, not a task still running inside it),
     silently killing the job mid-transform and leaving it stuck in "running"
     forever. Cloud Tasks' dispatch_deadline (enqueue_raster_transform) is set
-    to cover this same window so it doesn't consider the call itself timed out."""
+    to cover this same window so it doesn't consider the call itself timed out
+    — but on a very large file it can still fire a retry before this finishes,
+    or the instance can die outright (OOM/signal kill) with no chance to
+    write its own failure; fail_stale_running_jobs catches the latter, the
+    idempotency check below catches the former."""
+    fail_stale_running_jobs()
+    if get_job_status(job.job_id) in ("done", "failed", "cancelled"):
+        return {"status": "skipped_duplicate_dispatch"}
     await run_in_threadpool(_do_transform, job)
     return {"status": "done"}
 
 
-# ── Gap detection ─────────────────────────────────────────────────────────────
+# ── Land cover segmentation ────────────────────────────────────────────────────
 
 def _geojson_to_shp(geojson_path: str, tmpdir: str, target_epsg: int) -> str:
     """Convert GeoJSON to shapefile reprojected to target_epsg."""
@@ -716,6 +953,39 @@ def _geojson_to_shp(geojson_path: str, tmpdir: str, target_epsg: int) -> str:
     with fiona.open(out_shp, "w", driver="ESRI Shapefile", crs=crs, schema=schema) as dst:
         dst.write({"geometry": mapping(merged), "properties": {}})
     return out_shp
+
+
+def _geojson_features_to_shp(geojson_path: str, out_shp: str, epsg: Optional[int]):
+    """Convert a multi-feature GeoJSON (with 'class'/'area_ha' properties) to
+    a shapefile, preserving per-feature attributes — unlike _geojson_to_shp
+    above, which unions everything into one blank-attribute polygon (built
+    for AOI clipping, not for a labeled multi-patch output)."""
+    import json, fiona
+    from fiona.crs import from_epsg as fiona_epsg
+    from shapely.geometry import shape, mapping
+
+    with open(geojson_path) as f:
+        gj = json.load(f)
+
+    schema = {"geometry": "Polygon", "properties": {"class": "str:20", "area_ha": "float"}}
+    crs = fiona_epsg(epsg or 4326)
+    with fiona.open(out_shp, "w", driver="ESRI Shapefile", crs=crs, schema=schema) as dst:
+        for feat in gj.get("features", []):
+            props = feat.get("properties", {})
+            dst.write({
+                "geometry": mapping(shape(feat["geometry"])),
+                "properties": {"class": props.get("class", ""), "area_ha": props.get("area_ha", 0.0)},
+            })
+
+
+def _zip_shapefile(shp_path: str, zip_path: str):
+    import zipfile
+    base = os.path.splitext(shp_path)[0]
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+            p = base + ext
+            if os.path.exists(p):
+                zf.write(p, arcname=os.path.basename(p))
 
 
 def _download_vector_to_shp(gcs_path: str, tmpdir: str, job_id: str, target_epsg: int) -> str:
@@ -763,201 +1033,415 @@ def _download_vector_to_shp(gcs_path: str, tmpdir: str, job_id: str, target_epsg
     return out_shp
 
 
-def _gaps_geojson_to_shapefile(geojson_path: str, shp_path: str, epsg: int = 4326) -> None:
-    """Converts the gap-polygon GeoJSON (already in EPSG:4326) to an ESRI
-    Shapefile with area_m2/area_ha fields — the GIS-ready deliverable
-    (QGIS/ArcGIS) alongside the GeoJSON and the density-visualization raster."""
-    import json as _json
-    from osgeo import ogr, osr
-    from pathlib import Path as _Path
-
-    with open(geojson_path) as f:
-        data = _json.load(f)
-
-    driver = ogr.GetDriverByName("ESRI Shapefile")
-    if _Path(shp_path).exists():
-        driver.DeleteDataSource(shp_path)
-
-    ds    = driver.CreateDataSource(shp_path)
-    srs   = osr.SpatialReference()
-    srs.ImportFromEPSG(epsg)
-    layer = ds.CreateLayer("gaps", srs, ogr.wkbMultiPolygon)
-    layer.CreateField(ogr.FieldDefn("area_m2", ogr.OFTReal))
-    layer.CreateField(ogr.FieldDefn("area_ha", ogr.OFTReal))
-    feat_defn = layer.GetLayerDefn()
-
-    for feature in data.get("features", []):
-        props = feature.get("properties") or {}
-        geom  = ogr.CreateGeometryFromJson(_json.dumps(feature["geometry"]))
-        feat  = ogr.Feature(feat_defn)
-        feat.SetGeometry(geom)
-        feat.SetField("area_m2", float(props.get("area_m2") or 0))
-        feat.SetField("area_ha", float(props.get("area_ha") or 0))
-        layer.CreateFeature(feat)
-
-    ds.Destroy()
-
-
-def _zip_shapefile(shp_path: str, zip_path: str) -> None:
-    """Zips the .shp sidecar files (.shp/.shx/.dbf/.prj) into one archive."""
-    import zipfile
-    from pathlib import Path as _Path
-    stem = _Path(shp_path).with_suffix("")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for ext in (".shp", ".shx", ".dbf", ".prj"):
-            p = stem.with_suffix(ext)
-            if p.exists():
-                zf.write(p, arcname=p.name)
-
-
-class GapDetectionJob(BaseModel):
+class SegmentationJob(BaseModel):
     job_id: str
     image_id: str
     params: dict = {}
     clerk_id: str = ""
 
 
-def _do_analyze_gaps(job: GapDetectionJob):
-    update_job(job.job_id, "running", "Starting gap detection...")
-    publish_status(job.job_id, "running", "Starting gap detection...")
+def _fetch_source_raster(job_id: str, clerk_id: str, image_id: str, tmpdir: str, cog_gcs_path: str,
+                          filename: str = "source.tif") -> str:
+    """Downloads (or streams via /vsigs/ if large) the image's COG,
+    returning a local or /vsigs/ path — shared by every raster-analysis job.
+    filename lets callers that fetch two images into the same tmpdir (e.g.
+    change detection) avoid collisions."""
+    file_size = get_gcs_file_size(cog_gcs_path)
+    size_mb   = file_size / 1024 / 1024
+    if file_size > LARGE_FILE_THRESHOLD_BYTES:
+        update_job(job_id, "running", f"Large file ({size_mb:.0f} MB) — streaming from GCS...")
+        return vsigs_path(cog_gcs_path)
+    update_job(job_id, "running", f"Downloading ({size_mb:.0f} MB)...")
+    src_path = os.path.join(tmpdir, filename)
+    download_from_gcs(cog_gcs_path, src_path)
+    return src_path
+
+
+def _apply_aoi_clip(src_path: str, cog_gcs_path: str, params: dict, tmpdir: str, job_id: str) -> str:
+    """Clips src_path to an AOI (GeoJSON pasted in params, or a vector_id
+    reference) if either is present in params — otherwise returns src_path
+    unchanged. Shared by every raster-analysis job that accepts an AOI."""
+    aoi_geojson = params.get("aoi_geojson")
+    vector_id   = params.get("vector_id")
+    if not (aoi_geojson or vector_id):
+        return src_path
+
+    import json as _json
+    import rasterio as _rio
+    import fiona as _fiona2
+    from osgeo import gdal as _gdal
+
+    full_path = src_path if not src_path.startswith("/vsigs/") else f"/vsigs/{GCS_BUCKET}/{cog_gcs_path}"
+    with _rio.open(full_path) as _src:
+        raster_epsg = _src.crs.to_epsg() if _src.crs else 3857
+
+    aoi_shp_path = os.path.join(tmpdir, "aoi.shp")
+    if aoi_geojson:
+        update_job(job_id, "running", "Applying AOI clip (GeoJSON)...")
+        gj_path = os.path.join(tmpdir, "aoi.geojson")
+        gj_data = aoi_geojson if isinstance(aoi_geojson, dict) else _json.loads(aoi_geojson)
+        with open(gj_path, "w") as _f:
+            _json.dump(gj_data, _f)
+        aoi_shp_path = _geojson_to_shp(gj_path, tmpdir, raster_epsg)
+    elif vector_id:
+        update_job(job_id, "running", "Applying AOI clip (vector)...")
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("SELECT gcs_path FROM vectors WHERE id = %s", (vector_id,))
+        vec = cur.fetchone(); cur.close(); conn.close()
+        if vec:
+            aoi_shp_path = _download_vector_to_shp(vec["gcs_path"], tmpdir, job_id, raster_epsg)
+
+    with _fiona2.open(aoi_shp_path) as _v:
+        minx, miny, maxx, maxy = _v.bounds
+    clipped_path = os.path.join(tmpdir, "clipped.tif")
+    _gdal.Warp(clipped_path, full_path,
+        format="GTiff", outputBounds=[minx, miny, maxx, maxy],
+        creationOptions=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=YES"])
+    return clipped_path
+
+
+def _upload_patch_outputs(job_id: str, tmpdir: str, geojson_path: str, base_name: str,
+                           geojson_label: str, shapefile_label: str, epsg: Optional[int],
+                           image_name: str = "output") -> None:
+    """Uploads a patches/polygons GeoJSON + a derived zipped shapefile to
+    GCS and registers both as job_outputs. Shared by every raster-analysis
+    job whose output is a set of labeled polygons — callers already have
+    epsg (from extract_metadata or their own working CRS) for the caller's
+    own job-summary bbox, so it isn't re-derived here.
+
+    image_name prefixes both the label (so a client with several jobs
+    running can tell outputs apart) and the shapefile's own internal
+    component filenames — _zip_shapefile names every file inside the
+    archive after the local shp path's stem, so the LOCAL filename (not
+    just the GCS path) has to carry it too."""
+    update_job(job_id, "running", "Uploading results...")
+
+    gj_gcs = f"jobs/{job_id}/{image_name}_{base_name}.geojson"
+    upload_to_gcs(geojson_path, gj_gcs, cache_seconds=3600)
+
+    shp_path = os.path.join(tmpdir, f"{image_name}_{base_name}.shp")
+    _geojson_features_to_shp(geojson_path, shp_path, epsg)
+    zip_path = os.path.join(tmpdir, f"{image_name}_{base_name}.zip")
+    _zip_shapefile(shp_path, zip_path)
+    zip_gcs = f"jobs/{job_id}/{image_name}_{base_name}.zip"
+    upload_to_gcs(zip_path, zip_gcs)
+
+    conn = get_conn()
+    cur  = conn.cursor()
+    cur.execute("""
+        INSERT INTO job_outputs (job_id, output_type, label, gcs_path, file_size_bytes, is_visualizable, layer_type, epsg)
+        VALUES (%s, 'geojson', %s, %s, %s, true, 'vector', %s)
+    """, (job_id, f"{image_name} — {geojson_label}", gj_gcs, os.path.getsize(geojson_path), epsg))
+    cur.execute("""
+        INSERT INTO job_outputs (job_id, output_type, label, gcs_path, file_size_bytes, is_visualizable, layer_type)
+        VALUES (%s, 'shapefile', %s, %s, %s, false, NULL)
+    """, (job_id, f"{image_name} — {shapefile_label}", zip_gcs, os.path.getsize(zip_path)))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def _do_segment_landcover(job: SegmentationJob):
+    update_job(job.job_id, "running", "Starting environment segmentation...")
+    publish_status(job.job_id, "running", "Starting environment segmentation...")
 
     cog_gcs_path = f"users/{job.clerk_id}/cogs/{job.image_id}.tif"
-    file_size    = get_gcs_file_size(cog_gcs_path)
-    use_vsigs    = file_size > LARGE_FILE_THRESHOLD_BYTES
-    size_mb      = file_size / 1024 / 1024
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        prob_cog_path = os.path.join(tmpdir, "gaps_prob.tif")
-        geojson_path  = os.path.join(tmpdir, "gaps.geojson")
+        geojson_path = os.path.join(tmpdir, "environments.geojson")
 
         try:
-            if use_vsigs:
-                update_job(job.job_id, "running", f"Large file ({size_mb:.0f} MB) — streaming from GCS...")
-                src_path = vsigs_path(cog_gcs_path)
-            else:
-                update_job(job.job_id, "running", f"Downloading ({size_mb:.0f} MB)...")
-                src_path = os.path.join(tmpdir, "source.tif")
-                download_from_gcs(cog_gcs_path, src_path)
+            src_path = _fetch_source_raster(job.job_id, job.clerk_id, job.image_id, tmpdir, cog_gcs_path)
+            src_path = _apply_aoi_clip(src_path, cog_gcs_path, job.params or {}, tmpdir, job.job_id)
 
-            # ── AOI clip ──────────────────────────────────────────────────────
-            params = job.params or {}
-            aoi_geojson = params.get("aoi_geojson")
-            vector_id   = params.get("vector_id")
-
-            if aoi_geojson or vector_id:
-                import json as _json
-                from rasterio.crs import CRS as _CRS
-                import rasterio as _rio
-                import fiona as _fiona
-                from osgeo import gdal as _gdal
-
-                # Get raster CRS
-                with _rio.open(src_path if not src_path.startswith("/vsigs/") else f"/vsigs/{GCS_BUCKET}/{cog_gcs_path}") as _src:
-                    raster_epsg = _src.crs.to_epsg() if _src.crs else 3857
-
-                # Build AOI shapefile
-                aoi_shp_path = os.path.join(tmpdir, "aoi.shp")
-                if aoi_geojson:
-                    update_job(job.job_id, "running", "Applying AOI clip (GeoJSON)...")
-                    gj_path = os.path.join(tmpdir, "aoi.geojson")
-                    gj_data = aoi_geojson if isinstance(aoi_geojson, dict) else _json.loads(aoi_geojson)
-                    with open(gj_path, "w") as _f:
-                        _json.dump(gj_data, _f)
-                    aoi_shp_path = _geojson_to_shp(gj_path, tmpdir, raster_epsg)
-                elif vector_id:
-                    update_job(job.job_id, "running", "Applying AOI clip (vector)...")
-                    conn = get_conn(); cur = conn.cursor()
-                    cur.execute("SELECT gcs_path FROM vectors WHERE id = %s", (vector_id,))
-                    vec = cur.fetchone(); cur.close(); conn.close()
-                    if vec:
-                        aoi_shp_path = _download_vector_to_shp(vec["gcs_path"], tmpdir, job.job_id, raster_epsg)
-
-                # Clip raster to AOI bounds
-                import fiona as _fiona2
-                with _fiona2.open(aoi_shp_path) as _v:
-                    minx, miny, maxx, maxy = _v.bounds
-                clipped_path = os.path.join(tmpdir, "clipped.tif")
-                _gdal.Warp(clipped_path, src_path if not src_path.startswith("/vsigs/") else f"/vsigs/{GCS_BUCKET}/{cog_gcs_path}",
-                    format="GTiff", outputBounds=[minx, miny, maxx, maxy],
-                    creationOptions=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=YES"])
-                src_path = clipped_path
-
-            from gaps_analyzer import detect_gaps
+            from landcover_segmenter import segment_landcover
 
             def _update(msg):
                 update_job(job.job_id, "running", msg)
                 publish_status(job.job_id, "running", msg)
 
-            stats = detect_gaps(
+            stats = segment_landcover(
                 src_path=src_path,
-                prob_cog_path=prob_cog_path,
                 geojson_path=geojson_path,
                 job_id=job.job_id,
                 update_job_fn=_update,
             )
 
-            # Build the GIS-ready shapefile deliverable alongside the GeoJSON
-            update_job(job.job_id, "running", "Writing shapefile...")
-            shp_path = os.path.join(tmpdir, "gaps.shp")
-            zip_path = os.path.join(tmpdir, "gaps_shapefile.zip")
-            _gaps_geojson_to_shapefile(geojson_path, shp_path, epsg=4326)
-            _zip_shapefile(shp_path, zip_path)
-
-            # Upload outputs to GCS
-            update_job(job.job_id, "running", "Uploading results...")
-            upload_to_gcs(prob_cog_path, f"jobs/{job.job_id}/gaps_probability.tif")
-            upload_to_gcs(geojson_path,  f"jobs/{job.job_id}/gaps.geojson")
-            upload_to_gcs(zip_path,      f"jobs/{job.job_id}/gaps_shapefile.zip")
-
-            # Register outputs in DB
-            conn = get_conn()
-            cur  = conn.cursor()
-            cur.execute("""
-                INSERT INTO job_outputs (job_id, output_type, label, gcs_path, file_size_bytes, is_visualizable, layer_type)
-                VALUES
-                  (%s, 'raster_cog', 'Gap probability map',              %s, %s, true,  'raster'),
-                  (%s, 'geojson',    'Detected gap boundaries (GeoJSON)', %s, %s, true,  'vector'),
-                  (%s, 'shapefile',  'Detected gap boundaries (Shapefile)', %s, %s, false, NULL)
-            """, (
-                job.job_id, f"jobs/{job.job_id}/gaps_probability.tif",  os.path.getsize(prob_cog_path),
-                job.job_id, f"jobs/{job.job_id}/gaps.geojson",          os.path.getsize(geojson_path),
-                job.job_id, f"jobs/{job.job_id}/gaps_shapefile.zip",    os.path.getsize(zip_path),
-            ))
-            conn.commit()
-            cur.close()
-            conn.close()
-
-            summary_msg = (
-                f"Gap detection complete — {stats['gap_count']} gaps detected, "
-                f"{stats['gap_pct']}% of area ({stats['gap_area_ha']} ha)"
+            img_meta = extract_metadata(src_path)
+            epsg = int(img_meta["epsg"]) if img_meta.get("epsg") else None
+            _upload_patch_outputs(
+                job.job_id, tmpdir, geojson_path, "environments",
+                "Environment patches (GeoJSON)", "Environment patches (shapefile)", epsg,
+                image_name=get_image_name(job.image_id),
             )
-            # Save summary with bbox for map zoom
-            try:
-                img_meta = extract_metadata(src_path)
-                bbox = img_meta.get("bbox", {})
-                update_job_summary(job.job_id, {
-                    **stats,
-                    "bbox": [bbox.get("minx"), bbox.get("miny"), bbox.get("maxx"), bbox.get("maxy")]
-                    if bbox else None
-                })
-            except Exception:
-                pass
+
+            veg_pct = stats["classes"]["vegetation"]["pct"]
+            summary_msg = f"Segmentation complete — {stats['patch_count']} patches, {veg_pct}% vegetation cover"
+            bbox = img_meta.get("bbox", {})
+            update_job_summary(job.job_id, {
+                **stats,
+                "bbox": [bbox.get("minx"), bbox.get("miny"), bbox.get("maxx"), bbox.get("maxy")]
+                if bbox else None
+            })
             update_job(job.job_id, "done", summary_msg)
             publish_status(job.job_id, "done", summary_msg)
 
         except Exception as e:
             update_job(job.job_id, "failed", str(e))
             publish_status(job.job_id, "failed", str(e))
-            logging.error("Gap detection failed for job %s: %s", job.job_id, str(e))
+            logging.error("Environment segmentation failed for job %s: %s", job.job_id, str(e))
 
 
-@app.post("/analyze/gaps")
-async def analyze_gaps(job: GapDetectionJob):
+@app.post("/analyze/segment")
+async def analyze_segment(job: SegmentationJob):
     """Runs synchronously within the request — see the identical note on
     /transform above. BackgroundTasks here let Cloud Run scale the instance
-    down the moment the "accepted" response was sent, silently killing gap
-    detection mid-run and leaving the job stuck in "running" forever (this
-    is exactly what happened — same bug, reintroduced). Cloud Tasks'
-    dispatch_deadline (enqueue_raster_analysis) covers this window."""
-    await run_in_threadpool(_do_analyze_gaps, job)
+    down the moment the "accepted" response was sent, silently killing the
+    job mid-run and leaving it stuck in "running" forever. Cloud Tasks'
+    dispatch_deadline (enqueue_raster_analysis) covers this window — but on
+    a slow job it can still fire a retry before this finishes; skip it if
+    this job_id is already terminal instead of reprocessing it."""
+    fail_stale_running_jobs()
+    if get_job_status(job.job_id) in ("done", "failed", "cancelled"):
+        return {"status": "skipped_duplicate_dispatch"}
+    await run_in_threadpool(_do_segment_landcover, job)
     return {"status": "done"}
+
+
+# ── Vegetation Coverage & Gaps ──────────────────────────────────────────────
+
+def _do_vegetation_gaps(job: SegmentationJob):
+    update_job(job.job_id, "running", "Starting vegetation coverage analysis...")
+    publish_status(job.job_id, "running", "Starting vegetation coverage analysis...")
+
+    cog_gcs_path = f"users/{job.clerk_id}/cogs/{job.image_id}.tif"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        geojson_path = os.path.join(tmpdir, "vegetation_gaps.geojson")
+
+        try:
+            src_path = _fetch_source_raster(job.job_id, job.clerk_id, job.image_id, tmpdir, cog_gcs_path)
+            src_path = _apply_aoi_clip(src_path, cog_gcs_path, job.params or {}, tmpdir, job.job_id)
+
+            from vegetation_gaps import detect_vegetation_gaps
+
+            def _update(msg):
+                update_job(job.job_id, "running", msg)
+                publish_status(job.job_id, "running", msg)
+
+            stats = detect_vegetation_gaps(
+                src_path=src_path,
+                geojson_path=geojson_path,
+                job_id=job.job_id,
+                update_job_fn=_update,
+            )
+
+            img_meta = extract_metadata(src_path)
+            epsg = int(img_meta["epsg"]) if img_meta.get("epsg") else None
+            _upload_patch_outputs(
+                job.job_id, tmpdir, geojson_path, "vegetation_gaps",
+                "Vegetation & gaps (GeoJSON)", "Vegetation & gaps (shapefile)", epsg,
+                image_name=get_image_name(job.image_id),
+            )
+
+            summary_msg = (f"Done — {stats['vegetation_pct']}% vegetation cover, "
+                            f"{stats['gap_count']} gaps ({stats['gap_area_ha']} ha)")
+            bbox = img_meta.get("bbox", {})
+            update_job_summary(job.job_id, {
+                **stats,
+                "bbox": [bbox.get("minx"), bbox.get("miny"), bbox.get("maxx"), bbox.get("maxy")]
+                if bbox else None
+            })
+            update_job(job.job_id, "done", summary_msg)
+            publish_status(job.job_id, "done", summary_msg)
+
+        except Exception as e:
+            update_job(job.job_id, "failed", str(e))
+            publish_status(job.job_id, "failed", str(e))
+            logging.error("Vegetation gaps analysis failed for job %s: %s", job.job_id, str(e))
+
+
+@app.post("/analyze/vegetation-gaps")
+async def analyze_vegetation_gaps(job: SegmentationJob):
+    """Runs synchronously within the request — see the identical note on
+    /transform above, and the duplicate-dispatch note on /analyze/segment."""
+    fail_stale_running_jobs()
+    if get_job_status(job.job_id) in ("done", "failed", "cancelled"):
+        return {"status": "skipped_duplicate_dispatch"}
+    await run_in_threadpool(_do_vegetation_gaps, job)
+    return {"status": "done"}
+
+
+# ── Crop Row & Gap Analysis ─────────────────────────────────────────────────
+
+def _do_crop_rows(job: SegmentationJob):
+    update_job(job.job_id, "running", "Starting crop row analysis...")
+    publish_status(job.job_id, "running", "Starting crop row analysis...")
+
+    cog_gcs_path = f"users/{job.clerk_id}/cogs/{job.image_id}.tif"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        geojson_path = os.path.join(tmpdir, "crop_rows.geojson")
+
+        try:
+            src_path = _fetch_source_raster(job.job_id, job.clerk_id, job.image_id, tmpdir, cog_gcs_path)
+            src_path = _apply_aoi_clip(src_path, cog_gcs_path, job.params or {}, tmpdir, job.job_id)
+
+            from crop_rows import analyze_crop_rows
+
+            def _update(msg):
+                update_job(job.job_id, "running", msg)
+                publish_status(job.job_id, "running", msg)
+
+            stats = analyze_crop_rows(
+                src_path=src_path,
+                geojson_path=geojson_path,
+                job_id=job.job_id,
+                update_job_fn=_update,
+            )
+
+            img_meta = extract_metadata(src_path)
+            epsg = int(img_meta["epsg"]) if img_meta.get("epsg") else None
+            _upload_patch_outputs(
+                job.job_id, tmpdir, geojson_path, "crop_rows",
+                "Crop rows & gaps (GeoJSON)", "Crop rows & gaps (shapefile)", epsg,
+                image_name=get_image_name(job.image_id),
+            )
+
+            rows_msg = f"{stats['estimated_row_count']} rows @ {stats['row_spacing_m']}m spacing" \
+                if stats["row_spacing_m"] else "no clear row pattern found"
+            summary_msg = f"Done — {rows_msg}, {stats['gap_count']} gaps ({stats['gap_area_ha']} ha)"
+            bbox = img_meta.get("bbox", {})
+            update_job_summary(job.job_id, {
+                **stats,
+                "bbox": [bbox.get("minx"), bbox.get("miny"), bbox.get("maxx"), bbox.get("maxy")]
+                if bbox else None
+            })
+            update_job(job.job_id, "done", summary_msg)
+            publish_status(job.job_id, "done", summary_msg)
+
+        except Exception as e:
+            update_job(job.job_id, "failed", str(e))
+            publish_status(job.job_id, "failed", str(e))
+            logging.error("Crop row analysis failed for job %s: %s", job.job_id, str(e))
+
+
+@app.post("/analyze/crop-rows")
+async def analyze_crop_rows_endpoint(job: SegmentationJob):
+    """Runs synchronously within the request — see the identical note on
+    /transform above, and the duplicate-dispatch note on /analyze/segment."""
+    fail_stale_running_jobs()
+    if get_job_status(job.job_id) in ("done", "failed", "cancelled"):
+        return {"status": "skipped_duplicate_dispatch"}
+    await run_in_threadpool(_do_crop_rows, job)
+    return {"status": "done"}
+
+
+# ── Change Detection ──────────────────────────────────────────────────────────
+
+class ChangeDetectionJob(BaseModel):
+    job_id: str
+    image_id: str
+    image_id_2: str
+    params: dict = {}
+    clerk_id: str = ""
+
+
+def _do_change_detection(job: ChangeDetectionJob):
+    update_job(job.job_id, "running", "Starting change detection...")
+    publish_status(job.job_id, "running", "Starting change detection...")
+
+    cog_gcs_before = f"users/{job.clerk_id}/cogs/{job.image_id}.tif"
+    cog_gcs_after  = f"users/{job.clerk_id}/cogs/{job.image_id_2}.tif"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        geojson_path = os.path.join(tmpdir, "change.geojson")
+
+        try:
+            path_before = _fetch_source_raster(job.job_id, job.clerk_id, job.image_id, tmpdir,
+                                                cog_gcs_before, filename="before.tif")
+            path_after  = _fetch_source_raster(job.job_id, job.clerk_id, job.image_id_2, tmpdir,
+                                                cog_gcs_after, filename="after.tif")
+
+            from change_detection import detect_change
+
+            def _update(msg):
+                update_job(job.job_id, "running", msg)
+                publish_status(job.job_id, "running", msg)
+
+            stats = detect_change(
+                path_before=path_before,
+                path_after=path_after,
+                geojson_path=geojson_path,
+                job_id=job.job_id,
+                tmpdir=tmpdir,
+                update_job_fn=_update,
+            )
+
+            import rasterio as _rio
+            with _rio.open(path_before) as _src:
+                epsg = _src.crs.to_epsg() if _src.crs else None
+
+            _upload_patch_outputs(
+                job.job_id, tmpdir, geojson_path, "change",
+                "Change detection (GeoJSON)", "Change detection (shapefile)", epsg,
+                image_name=f"{get_image_name(job.image_id)}_vs_{get_image_name(job.image_id_2)}",
+            )
+
+            bbox4326 = None
+            ob = stats.get("bbox")
+            if ob:
+                if epsg and epsg != 4326:
+                    from rasterio.warp import transform_bounds
+                    l, b, r, t = transform_bounds(f"EPSG:{epsg}", "EPSG:4326",
+                                                   ob["minx"], ob["miny"], ob["maxx"], ob["maxy"])
+                    bbox4326 = [l, b, r, t]
+                else:
+                    bbox4326 = [ob["minx"], ob["miny"], ob["maxx"], ob["maxy"]]
+
+            summary_msg = (f"Done — {stats['high_confidence_area_ha']} ha high-confidence change "
+                            f"({stats['loss_area_ha']} ha loss, {stats['gain_area_ha']} ha gain)")
+            update_job_summary(job.job_id, {**stats, "bbox": bbox4326})
+            update_job(job.job_id, "done", summary_msg)
+            publish_status(job.job_id, "done", summary_msg)
+
+        except Exception as e:
+            update_job(job.job_id, "failed", str(e))
+            publish_status(job.job_id, "failed", str(e))
+            logging.error("Change detection failed for job %s: %s", job.job_id, str(e))
+
+
+@app.post("/analyze/change-detection")
+async def analyze_change_detection(job: ChangeDetectionJob):
+    """Runs synchronously within the request — see the identical note on
+    /transform above, and the duplicate-dispatch note on /analyze/segment."""
+    fail_stale_running_jobs()
+    if get_job_status(job.job_id) in ("done", "failed", "cancelled"):
+        return {"status": "skipped_duplicate_dispatch"}
+    await run_in_threadpool(_do_change_detection, job)
+    return {"status": "done"}
+
+
+# ── Anotación (etapa 2): muestra de una celda lista / descarga de una ronda ──
+# Síncronos a propósito (igual que /transform): Cloud Run puede apagar la
+# instancia apenas se responde, así que no se usan BackgroundTasks.
+import annotation_samples as _anot
+
+
+@app.post("/annotation/sample")
+def annotation_sample(req: dict):
+    out = _anot.process_sample_request(req, get_conn, GCS_BUCKET)
+    if out["status"] != "ok":
+        # 500 → Cloud Tasks reintenta según la política de la cola; el visor
+        # ya muestra el error y permite reintentar a mano.
+        raise HTTPException(status_code=500, detail=out["error"])
+    return out
+
+
+@app.post("/annotation/export")
+def annotation_export(req: dict):
+    out = _anot.process_export_request(req, get_conn, GCS_BUCKET)
+    if out["status"] != "ok":
+        raise HTTPException(status_code=500, detail=out["error"])
+    return out
+

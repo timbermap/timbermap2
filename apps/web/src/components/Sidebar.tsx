@@ -5,6 +5,7 @@ import { UserButton, useUser } from '@clerk/nextjs'
 import { useState, useEffect } from 'react'
 import SubscriptionPage from './SubscriptionPage'
 import TeamPage from './TeamPage'
+import EmailAliasesPage from './EmailAliasesPage'
 
 const nav = [
   { label: 'Dashboard', href: '/dashboard', icon: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 flex-shrink-0"><path fillRule="evenodd" d="M9.293 2.293a1 1 0 0 1 1.414 0l7 7A1 1 0 0 1 17 11h-1v6a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-3a1 1 0 0 0-1-1H9a1 1 0 0 0-1 1v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-6H3a1 1 0 0 1-.707-1.707l7-7Z" clipRule="evenodd"/></svg> },
@@ -15,6 +16,8 @@ const nav = [
   { label: 'Map',       href: '/dashboard/map', icon: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 flex-shrink-0"><path fillRule="evenodd" d="m9.69 18.933.003.001C9.89 19.02 10 19 10 19s.11.02.308-.066l.002-.001.006-.003.018-.008a5.741 5.741 0 0 0 .281-.14c.186-.096.446-.24.757-.433.62-.384 1.445-.966 2.274-1.765C15.302 14.988 17 12.493 17 9A7 7 0 1 0 3 9c0 3.492 1.698 5.988 3.355 7.584a13.731 13.731 0 0 0 2.273 1.765 11.842 11.842 0 0 0 .788.472l.018.008.006.003ZM10 11.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z" clipRule="evenodd"/></svg> },
 ]
 
+const annotationNav = { label: 'Anotación', href: '/dashboard/annotation', icon: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 flex-shrink-0"><path d="m5.433 13.917 1.262-3.155A4 4 0 0 1 7.58 9.42l6.92-6.918a2.121 2.121 0 0 1 3 3l-6.92 6.918c-.383.383-.84.685-1.343.886l-3.154 1.262a.5.5 0 0 1-.65-.65Z"/><path d="M3.5 5.75c0-.69.56-1.25 1.25-1.25H10A.75.75 0 0 0 10 3H4.75A2.75 2.75 0 0 0 2 5.75v9.5A2.75 2.75 0 0 0 4.75 18h9.5A2.75 2.75 0 0 0 17 15.25V10a.75.75 0 0 0-1.5 0v5.25c0 .69-.56 1.25-1.25 1.25h-9.5c-.69 0-1.25-.56-1.25-1.25v-9.5Z"/></svg> }
+
 const API = process.env.NEXT_PUBLIC_API_URL || 'https://timbermap-api-tjrp7tcqaa-uc.a.run.app'
 
 export default function Sidebar() {
@@ -22,7 +25,11 @@ export default function Sidebar() {
   const { user, isLoaded } = useUser()
   const [collapsed, setCollapsed]     = useState(true)
   const [isSuperadmin, setIsSuperadmin] = useState(false)
-  const [accountPlan, setAccountPlan] = useState<string | null>(null)
+  const [teamsEnabled, setTeamsEnabled] = useState(false)
+  const [aliasesEnabled, setAliasesEnabled] = useState(false)
+  // Sección "Anotación": solo para quien puede anotar (hoy superadmin; el
+  // backend decide en /annotation/me y revalida en cada endpoint).
+  const [canAnnotate, setCanAnnotate] = useState(false)
 
   useEffect(() => {
     const stored = localStorage.getItem('sidebar-collapsed')
@@ -35,15 +42,23 @@ export default function Sidebar() {
       .then(r => r.ok ? r.json() : null)
       .then(d => { if (d?.is_superadmin) setIsSuperadmin(true) })
       .catch(() => {})
+    fetch(`${API}/annotation/me`, { headers: { 'x-clerk-id': user.id } })
+      .then(r => r.ok ? r.json() : null)
+      .then(d => setCanAnnotate(!!d?.can_annotate))
+      .catch(() => {})
     fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } })
       .then(r => r.ok ? r.json() : null)
-      .then(d => { if (d?.account_plan) setAccountPlan(d.account_plan) })
+      .then(d => {
+        setTeamsEnabled(!!d?.teams_enabled)
+        setAliasesEnabled(!!d?.aliases_enabled)
+      })
       .catch(() => {})
   }, [isLoaded, user])
 
-  // Teams are a paid-plan perk (create_team already blocks 'basic' on the
-  // backend) — don't show the tab at all for a plain Basic account.
-  const showTeam = accountPlan !== 'basic'
+  // Teams and Share account are plan perks by default (disabled for Basic),
+  // but superadmin can override either per account — don't show a tab the
+  // backend would just reject.
+  const showTeam = teamsEnabled
 
   function toggle() {
     const next = !collapsed
@@ -63,19 +78,23 @@ export default function Sidebar() {
           {!collapsed ? (
             <Link href="/" className="flex items-center">
               <svg width="160" height="40" viewBox="0 0 300 72" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <circle cx="20" cy="20" r="20" fill="#6AA8A0"/>
-                <circle cx="44" cy="20" r="16" fill="#3D7A72"/>
-                <circle cx="30" cy="40" r="13" fill="#A0CECC"/>
+                <g transform="translate(2,1) scale(1.35)">
+                  <path d="M20 4C12 4 6 10 6 18c0 11 14 18 14 18s14-7 14-18c0-8-6-14-14-14Z" fill="#8FAE96"/>
+                  <circle cx="20" cy="13.5" r="4.3" fill="#223027"/>
+                  <circle cx="14.5" cy="21.5" r="3.6" fill="#223027"/>
+                  <circle cx="25.5" cy="21.5" r="3.6" fill="#223027"/>
+                </g>
                 <text x="68" y="28" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="26" fontWeight="700" letterSpacing="2" fill="#FFFFFF">TIMBERMAP</text>
                 <text x="68" y="46" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="12" fontWeight="400" fill="rgba(255,255,255,0.4)">Powered by Forestech Uy</text>
               </svg>
             </Link>
           ) : (
             <Link href="/" className="mx-auto">
-              <svg width="40" height="40" viewBox="0 0 60 72" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <circle cx="20" cy="20" r="20" fill="#6AA8A0"/>
-                <circle cx="44" cy="20" r="16" fill="#3D7A72"/>
-                <circle cx="30" cy="40" r="13" fill="#A0CECC"/>
+              <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M20 4C12 4 6 10 6 18c0 11 14 18 14 18s14-7 14-18c0-8-6-14-14-14Z" fill="#8FAE96"/>
+                <circle cx="20" cy="13.5" r="4.3" fill="#223027"/>
+                <circle cx="14.5" cy="21.5" r="3.6" fill="#223027"/>
+                <circle cx="25.5" cy="21.5" r="3.6" fill="#223027"/>
               </svg>
             </Link>
           )}
@@ -83,15 +102,15 @@ export default function Sidebar() {
 
         {/* Nav */}
         <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto">
-          {nav.map(item => {
+          {[...nav, ...(canAnnotate ? [annotationNav] : [])].map(item => {
             const active = path === item.href || (item.href !== '/dashboard' && path.startsWith(item.href))
             return (
               <Link key={item.href} href={item.href}
                 title={collapsed ? item.label : undefined}
                 className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm transition-all ${collapsed ? 'justify-center' : ''} ${
-                  active ? 'bg-[#3D7A72]/30 text-white font-medium' : 'text-white/55 hover:text-white hover:bg-white/10'
+                  active ? 'bg-[#4B6355]/30 text-white font-medium' : 'text-white/55 hover:text-white hover:bg-white/10'
                 }`}>
-                <span className={active ? 'text-[#A0CECC]' : 'text-white/35'}>{item.icon}</span>
+                <span className={active ? 'text-[#D8E3D2]' : 'text-white/35'}>{item.icon}</span>
                 {!collapsed && <span className="truncate">{item.label}</span>}
               </Link>
             )
@@ -101,7 +120,16 @@ export default function Sidebar() {
         {/* Footer */}
         <div className="border-t border-white/8 px-3 py-3">
           <div className={`flex items-center ${collapsed ? 'justify-center' : 'gap-3'} px-1 py-1`}>
-            <UserButton>
+            <UserButton
+              appearance={{
+                elements: {
+                  // Hides the "Connected accounts" section of Clerk's
+                  // built-in Account/Profile page — Clerk doesn't expose a
+                  // prop for this, only a documented element key to target.
+                  profileSection__connectedAccounts: 'hidden',
+                  profilePage__connectedAccounts: 'hidden',
+                },
+              }}>
               <UserButton.MenuItems>
                 <UserButton.Link
                   label="Stats"
@@ -125,9 +153,27 @@ export default function Sidebar() {
                   />
                 )}
               </UserButton.MenuItems>
+              {/* Bare label="account"/"security" (no url/children) reorders
+                  Clerk's built-in pages instead of replacing them — this is
+                  what lets our custom pages interleave in a specific order:
+                  Profile, Share account, Manage team, Security, Subscription. */}
+              <UserButton.UserProfilePage label="account" />
+              {aliasesEnabled && (
+                <UserButton.UserProfilePage
+                  label="Share account"
+                  url="share-account"
+                  labelIcon={
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
+                      <path d="M3 4a2 2 0 0 0-2 2v1.161l8.441 4.221a1.25 1.25 0 0 0 1.118 0L19 7.162V6a2 2 0 0 0-2-2H3Z"/>
+                      <path d="M19 8.839l-7.77 3.885a2.75 2.75 0 0 1-2.46 0L1 8.839V14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.839Z"/>
+                    </svg>
+                  }>
+                  <EmailAliasesPage compact />
+                </UserButton.UserProfilePage>
+              )}
               {showTeam && (
                 <UserButton.UserProfilePage
-                  label="Team"
+                  label="Manage team"
                   url="team"
                   labelIcon={
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
@@ -138,6 +184,7 @@ export default function Sidebar() {
                   <TeamPage compact />
                 </UserButton.UserProfilePage>
               )}
+              <UserButton.UserProfilePage label="security" />
               <UserButton.UserProfilePage
                 label="Subscription"
                 url="subscription"
@@ -160,7 +207,7 @@ export default function Sidebar() {
 
       {/* Toggle button */}
       <button onClick={toggle}
-        className="fixed top-1/2 -translate-y-1/2 z-40 w-5 h-10 flex items-center justify-center bg-[#1E3835] border border-white/10 rounded-r-lg hover:bg-[#3D7A72] transition-all shadow-md"
+        className="fixed top-1/2 -translate-y-1/2 z-40 w-5 h-10 flex items-center justify-center bg-[#1E3835] border border-white/10 rounded-r-lg hover:bg-[#4B6355] transition-all shadow-md"
         style={{ left: collapsed ? '64px' : '240px' }}
         title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"

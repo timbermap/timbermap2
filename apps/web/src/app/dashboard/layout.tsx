@@ -2,6 +2,7 @@
 import Sidebar from '@/components/Sidebar'
 import { useState, useEffect } from 'react'
 import { useUser } from '@clerk/nextjs'
+import { usePathname } from 'next/navigation'
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'https://timbermap-api-tjrp7tcqaa-uc.a.run.app'
 
@@ -9,6 +10,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [collapsed, setCollapsed] = useState(true)
   const { user, isLoaded } = useUser()
   const [accountReady, setAccountReady] = useState(false)
+  const path = usePathname()
+  // Superadmin has its own sidebar (see admin/page.tsx) — the client nav
+  // would just compete with it, so the admin route gets the full width.
+  const isAdminRoute = path?.startsWith('/dashboard/admin')
 
   useEffect(() => {
     const sync = () => {
@@ -40,14 +45,22 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   if (!isLoaded || !accountReady) {
     return (
-      <div className="min-h-screen bg-[#F4F7F7] flex items-center justify-center">
-        <div className="w-6 h-6 border-2 border-[#3D7A72] border-t-transparent rounded-full animate-spin"/>
+      <div className="min-h-screen bg-[#F4F6F1] flex items-center justify-center">
+        <div className="w-6 h-6 border-2 border-[#4B6355] border-t-transparent rounded-full animate-spin"/>
+      </div>
+    )
+  }
+
+  if (isAdminRoute) {
+    return (
+      <div className="min-h-screen bg-[#F4F6F1]">
+        <main className="min-h-screen">{children}</main>
       </div>
     )
   }
 
   return (
-    <div className="min-h-screen bg-[#F4F7F7]">
+    <div className="min-h-screen bg-[#F4F6F1]">
       <Sidebar />
       <main
         className="transition-all duration-200 min-h-screen"

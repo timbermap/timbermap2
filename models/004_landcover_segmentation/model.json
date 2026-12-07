@@ -1,0 +1,9 @@
+{
+  "model_id": "1fd10384-b22f-4e3f-bc4f-08772f6f1704",
+  "name": "Environment Segmentation",
+  "slug": "landcover-segmentation",
+  "pipeline_type": "landcover_segmentation",
+  "runner": "workers/raster/landcover_segmenter.py",
+  "gcs_weights_prefix": null,
+  "note": "No training / no weights — deterministic spectral-index classification (NDVI/NDWI or ExG) with a per-image Otsu threshold, sieve-filtered and vectorized into discrete environment patches (vegetation/bare_soil/water polygons). Implemented under workers/raster/, wired via /analyze/segment."
+}

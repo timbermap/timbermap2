@@ -37,7 +37,7 @@ gcloud run deploy ${SERVICE} \
   --platform managed \
   --no-allow-unauthenticated \
   --port 8080 \
-  --memory 8Gi \
+  --memory 16Gi \
   --cpu 4 \
   --concurrency 1 \
   --timeout 3600 \

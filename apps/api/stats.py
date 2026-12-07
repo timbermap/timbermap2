@@ -48,7 +48,7 @@ def fetch_stats(clerk_id: str) -> dict:
             COUNT(*)                                            AS total,
             COUNT(*) FILTER (WHERE status = 'running')         AS running,
             COUNT(*) FILTER (WHERE status = 'failed')          AS failed
-        FROM jobs WHERE owner_id = %s
+        FROM jobs WHERE owner_id = %s AND deleted_at IS NULL
         """,
         (owner_id,),
     )
@@ -164,7 +164,7 @@ def get_detailed_stats(clerk_id: str, requester_id: str = Depends(get_current_us
         LEFT JOIN images  i ON i.id = j.input_image_id
         LEFT JOIN vectors v ON v.id = j.input_vector_id
         LEFT JOIN models  m ON m.id = j.model_id
-        WHERE j.owner_id = %s
+        WHERE j.owner_id = %s AND j.deleted_at IS NULL
         ORDER BY j.created_at DESC
     """, (owner_id,))
     jobs = []

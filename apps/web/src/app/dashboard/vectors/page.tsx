@@ -24,6 +24,19 @@ type Vector = {
 type Job = { id: string; type: string; status: string; input_ref: Record<string, unknown> | null; input_vector_id?: string | null }
 type UploadItem = { file: File; progress: number; status: 'waiting'|'uploading'|'done'|'error'; message: string }
 
+// FastAPI's error body is either {detail: "message"} (HTTPException) or
+// {detail: [{msg: "...", loc: [...]}]} (a Pydantic validation error) — the
+// latter passed straight into `new Error()` used to render as a useless
+// "[object Object]" once stringified.
+function extractErrorMessage(err: unknown): string {
+  const detail = (err as { detail?: unknown } | null)?.detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map(d => (d && typeof d === 'object' && 'msg' in d) ? String((d as { msg: unknown }).msg) : String(d)).join(', ')
+  }
+  return 'Failed to get upload URL'
+}
+
 const UploadIcon = () => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4"><path d="M9.25 13.25a.75.75 0 0 0 1.5 0V4.636l2.955 3.129a.75.75 0 0 0 1.09-1.03l-4.25-4.5a.75.75 0 0 0-1.09 0l-4.25 4.5a.75.75 0 1 0 1.09 1.03L9.25 4.636v8.614Z"/><path d="M3.5 12.75a.75.75 0 0 0-1.5 0v2.5A2.75 2.75 0 0 0 4.75 18h10.5A2.75 2.75 0 0 0 18 15.25v-2.5a.75.75 0 0 0-1.5 0v2.5c0 .69-.56 1.25-1.25 1.25H4.75c-.69 0-1.25-.56-1.25-1.25v-2.5Z"/></svg>
 const DownloadIcon = () => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5"><path d="M10.75 2.75a.75.75 0 0 0-1.5 0v8.614L6.295 8.235a.75.75 0 1 0-1.09 1.03l4.25 4.5a.75.75 0 0 0 1.09 0l4.25-4.5a.75.75 0 0 0-1.09-1.03l-2.955 3.129V2.75Z"/><path d="M3.5 12.75a.75.75 0 0 0-1.5 0v2.5A2.75 2.75 0 0 0 4.75 18h10.5A2.75 2.75 0 0 0 18 15.25v-2.5a.75.75 0 0 0-1.5 0v2.5c0 .69-.56 1.25-1.25 1.25H4.75c-.69 0-1.25-.56-1.25-1.25v-2.5Z"/></svg>
 const TrashIcon = () => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5"><path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.52.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 3.193V3.75A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4ZM8.58 7.72a.75.75 0 0 0-1.5.06l.3 7.5a.75.75 0 1 0 1.5-.06l-.3-7.5Zm4.34.06a.75.75 0 1 0-1.5-.06l-.3 7.5a.75.75 0 1 0 1.5.06l.3-7.5Z" clipRule="evenodd"/></svg>
@@ -35,9 +48,23 @@ const StopIcon = () => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 2
 export default function VectorsPage() {
   const { user, isLoaded } = useUser()
   const [uploads, setUploads]         = useState<UploadItem[]>([])
+  const uploadingRef = useRef(false)
+  useEffect(() => {
+    uploadingRef.current = uploads.some(u => u.status === 'waiting' || u.status === 'uploading')
+  }, [uploads])
+  useEffect(() => {
+    function handleBeforeUnload(e: BeforeUnloadEvent) {
+      if (!uploadingRef.current) return
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [])
   const [vectors, setVectors]         = useState<Vector[]>([])
   const [activeVectorIds, setActiveVectorIds] = useState<Set<string>>(new Set())
   const [activeJobMap, setActiveJobMap]       = useState<Record<string, string>>({})
+  const [activeJobTypeMap, setActiveJobTypeMap] = useState<Record<string, string>>({})
   const [cancellingVec, setCancellingVec]     = useState<string | null>(null)
   const [loading, setLoading]         = useState(true)
   const [selectedId, setSelectedId]             = useState<string | null>(null)
@@ -68,14 +95,6 @@ export default function VectorsPage() {
 
   const [accountInfo, setAccountInfo] = useState<{ account_plan: string; storage_bytes: number; storage_limit_gb: number | null } | null>(null)
 
-  useEffect(() => {
-    if (!isLoaded || !user) return
-    fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } })
-      .then(r => r.ok ? r.json() : null)
-      .then(setAccountInfo)
-      .catch(() => {})
-  }, [isLoaded, user, API])
-
   const planTier = accountInfo?.account_plan || 'basic'
   const planStorageLimitGb = accountInfo?.storage_limit_gb ?? null
   const planStorageUsedGb  = accountInfo ? accountInfo.storage_bytes / 1e9 : null
@@ -83,13 +102,18 @@ export default function VectorsPage() {
   const fetchData = useCallback(async () => {
     if (!isLoaded || !user) { setLoading(false); return }
     try {
-      const [vecRes, jobsRes] = await Promise.all([
+      const [vecRes, jobsRes, accountRes] = await Promise.all([
         fetch(`${API}/vectors/${user.id}`),
         fetch(`${API}/jobs/${user.id}`),
+        fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } }).catch(() => null),
       ])
       if (!vecRes.ok || !jobsRes.ok) throw new Error('Fetch failed')
       const vecData  = await vecRes.json()
       const jobsData = await jobsRes.json()
+      // Storage usage is account-wide (shared across teammates), so it
+      // needs to stay in step with the same poll/refresh cycle as the
+      // vector list — not just fetched once on mount.
+      if (accountRes?.ok) setAccountInfo(await accountRes.json().catch(() => null))
       const vecs: Vector[] = vecData.vectors || []
       const changed = new Set<string>()
       vecs.forEach(v => {
@@ -105,14 +129,16 @@ export default function VectorsPage() {
       }
       const active = new Set<string>()
       const jobMap: Record<string, string> = {}
+      const jobTypeMap: Record<string, string> = {}
       for (const job of (jobsData.jobs || []) as Job[]) {
         if (job.status === 'queued' || job.status === 'running') {
           const vid = (job.input_ref?.vector_id as string | undefined) || job.input_vector_id || undefined
-          if (vid) { active.add(vid); jobMap[vid] = job.id }
+          if (vid) { active.add(vid); jobMap[vid] = job.id; jobTypeMap[vid] = job.type }
         }
       }
       setActiveVectorIds(active)
       setActiveJobMap(jobMap)
+      setActiveJobTypeMap(jobTypeMap)
     } catch (e) { console.error('fetchData failed:', e) }
     finally { setLoading(false) }
   }, [user, isLoaded, API])
@@ -168,12 +194,16 @@ export default function VectorsPage() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           filename: item.file.name, content_type: 'application/zip',
-          clerk_id: user.id, email: user.emailAddresses[0]?.emailAddress,
+          clerk_id: user.id,
+          email: user.primaryEmailAddress?.emailAddress || user.emailAddresses[0]?.emailAddress || undefined,
           username: user.username || user.firstName || user.id,
           file_type: 'vector', filesize: item.file.size,
         }),
       })
-      if (!res.ok) throw new Error('Failed to get signed URL')
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(extractErrorMessage(err))
+      }
       const { url, gcs_path } = await res.json()
       upd({ message: 'Uploading...' })
       await new Promise<void>((resolve, reject) => {
@@ -191,7 +221,7 @@ export default function VectorsPage() {
         body: JSON.stringify({ clerk_id: user.id, filename: item.file.name, gcs_path, filesize: item.file.size, file_type: 'vector' }),
       })
       upd({ status: 'done', progress: 100, message: 'Done' })
-    } catch (err) { upd({ status: 'error', message: 'Failed: ' + String(err) }) }
+    } catch (err) { upd({ status: 'error', message: 'Failed: ' + (err instanceof Error ? err.message : String(err)) }) }
   }
 
   async function handleFiles(e: React.ChangeEvent<HTMLInputElement>) {
@@ -306,11 +336,11 @@ export default function VectorsPage() {
   const statusBadge: Record<string, string> = {
     uploaded:   'bg-blue-50 text-blue-600',
     processing: 'bg-amber-50 text-amber-600',
-    ready:      'bg-[#EEF7F6] text-[#3D7A72]',
+    ready:      'bg-[#F4F6F1] text-[#4B6355]',
     failed:     'bg-red-50 text-red-500',
   }
   const progressColor: Record<string, string> = {
-    waiting: 'bg-gray-200', uploading: 'bg-[#3D7A72]', done: 'bg-[#6AA8A0]', error: 'bg-red-400',
+    waiting: 'bg-gray-200', uploading: 'bg-[#4B6355]', done: 'bg-[#8FAE96]', error: 'bg-red-400',
   }
 
   const deletingFilename = vectors.find(v => v.id === deletingId)?.filename
@@ -394,12 +424,12 @@ export default function VectorsPage() {
       {/* Header */}
       <div className="mb-6 flex items-start justify-between">
         <div>
-          <p className="text-xs font-medium tracking-widest uppercase text-[#6AA8A0] mb-1">Catalog</p>
+          <p className="text-xs font-medium tracking-widest uppercase text-[#8FAE96] mb-1">Catalog</p>
           <h1 className="text-2xl font-semibold text-[#1C1C1C]">Vectors</h1>
           <p className="text-gray-400 mt-1 text-sm">Upload and manage your shapefiles</p>
         </div>
         <button onClick={() => fileRef.current?.click()}
-          className="inline-flex items-center gap-2 bg-[#3D7A72] text-white px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-[#2A5750] transition-colors shadow-sm cursor-pointer">
+          className="inline-flex items-center gap-2 bg-[#4B6355] text-white px-4 py-2.5 rounded-xl text-sm font-medium hover:bg-[#405448] transition-colors shadow-sm cursor-pointer">
           <UploadIcon />Upload shapefile
         </button>
         <input ref={fileRef} type="file" accept=".zip" multiple className="hidden" onChange={handleFiles} />
@@ -415,7 +445,7 @@ export default function VectorsPage() {
           {planStorageLimitGb !== null && planStorageUsedGb !== null && (
             <>
               <div className="w-28 h-1.5 rounded-full bg-gray-100 overflow-hidden flex-shrink-0">
-                <div className={`h-full rounded-full ${planStorageUsedGb / planStorageLimitGb > 0.9 ? 'bg-red-400' : 'bg-[#6AA8A0]'}`}
+                <div className={`h-full rounded-full ${planStorageUsedGb / planStorageLimitGb > 0.9 ? 'bg-red-400' : 'bg-[#8FAE96]'}`}
                   style={{ width: `${Math.min(100, (planStorageUsedGb / planStorageLimitGb) * 100)}%` }} />
               </div>
               <span className="font-medium text-gray-500 flex-shrink-0">
@@ -430,9 +460,9 @@ export default function VectorsPage() {
       )}
 
       {/* Instructions */}
-      <div className="mb-5 bg-[#EEF7F6] border border-[#A0CECC] rounded-2xl p-4">
-        <p className="text-sm font-medium text-[#3D7A72] mb-2">How to prepare your shapefile</p>
-        <ol className="text-sm text-[#2A5750] space-y-1 list-decimal list-inside">
+      <div className="mb-5 bg-[#F4F6F1] border border-[#D8E3D2] rounded-2xl p-4">
+        <p className="text-sm font-medium text-[#4B6355] mb-2">How to prepare your shapefile</p>
+        <ol className="text-sm text-[#405448] space-y-1 list-decimal list-inside">
           <li>Locate your folder containing .shp, .shx, .dbf, .prj files</li>
           <li>Select all files → right-click → Compress (Mac) or Send to Zip (Windows)</li>
           <li>Upload the .zip file here</li>
@@ -442,8 +472,8 @@ export default function VectorsPage() {
       {/* Upload progress */}
       {uploads.length > 0 && (
         <div className="mb-5 bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-          <div className="px-5 py-3 border-b border-gray-50 bg-[#EEF7F6]">
-            <p className="text-xs font-medium tracking-widest uppercase text-[#6AA8A0]">
+          <div className="px-5 py-3 border-b border-gray-50 bg-[#F4F6F1]">
+            <p className="text-xs font-medium tracking-widest uppercase text-[#8FAE96]">
               Uploading {uploads.length} file{uploads.length > 1 ? 's' : ''}
             </p>
           </div>
@@ -471,12 +501,12 @@ export default function VectorsPage() {
               <label className="text-xs font-medium text-gray-500 block mb-1.5">Target EPSG code</label>
               <input type="text" placeholder="e.g. 4326 or 32718"
                 value={newEpsg} onChange={e => setNewEpsg(e.target.value)}
-                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] focus:ring-2 focus:ring-[#6AA8A0]/10 transition-all" />
+                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] focus:ring-2 focus:ring-[#8FAE96]/10 transition-all" />
               <p className="text-xs text-gray-300 mt-1.5">Find EPSG codes at epsg.io</p>
             </div>
             <div className="flex gap-2 mt-6">
               <button onClick={handleTransform} disabled={transforming || !newEpsg}
-                className="flex-1 bg-[#3D7A72] text-white py-2.5 rounded-xl text-sm font-medium hover:bg-[#2A5750] transition-colors disabled:opacity-50 shadow-sm cursor-pointer disabled:cursor-default">
+                className="flex-1 bg-[#4B6355] text-white py-2.5 rounded-xl text-sm font-medium hover:bg-[#405448] transition-colors disabled:opacity-50 shadow-sm cursor-pointer disabled:cursor-default">
                 {transforming ? 'Queuing...' : 'Run transform'}
               </button>
               <button onClick={() => { setShowTransform(false); setSelectedId(null) }}
@@ -513,9 +543,9 @@ export default function VectorsPage() {
       {!isLoaded || loading ? (
         <Spinner text="Loading vectors..." />
       ) : vectors.length === 0 && uploads.length === 0 ? (
-        <div className="bg-white rounded-2xl border-2 border-dashed border-gray-200 p-20 text-center cursor-pointer hover:border-[#A0CECC] hover:bg-[#F4F9F9] transition-all group"
+        <div className="bg-white rounded-2xl border-2 border-dashed border-gray-200 p-20 text-center cursor-pointer hover:border-[#D8E3D2] hover:bg-[#F4F9F9] transition-all group"
           onClick={() => fileRef.current?.click()}>
-          <div className="w-12 h-12 rounded-2xl bg-[#EEF7F6] flex items-center justify-center mx-auto mb-4 text-[#6AA8A0]">
+          <div className="w-12 h-12 rounded-2xl bg-[#F4F6F1] flex items-center justify-center mx-auto mb-4 text-[#8FAE96]">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-6 h-6"><path fillRule="evenodd" d="M8.157 2.176a1.5 1.5 0 0 0-1.147 0l-4.084 1.69A1.5 1.5 0 0 0 2 5.25v10.877a1.5 1.5 0 0 0 2.074 1.386l3.51-1.452 4.26 1.762a1.5 1.5 0 0 0 1.146 0l4.083-1.69A1.5 1.5 0 0 0 18 14.75V3.872a1.5 1.5 0 0 0-2.073-1.386l-3.51 1.452-4.26-1.762ZM7.5 5v11.25L5 17.5V5.75l2.5-1.034V5Zm2.5 11.25V5L12.5 3.75v11.25L10 16.25Zm2.5.5v-11.5l2.5-1.034V14.25l-2.5 1.034v-.5.466Z" clipRule="evenodd"/></svg>
           </div>
           <p className="text-gray-500 text-sm font-medium">Click to upload shapefiles</p>
@@ -525,7 +555,7 @@ export default function VectorsPage() {
         <>
           {/* Bulk action bar */}
           {selected.size > 0 && (
-            <div className="mb-3 flex items-center gap-3 bg-[#1A2624] text-white rounded-xl px-4 py-2.5 text-sm">
+            <div className="mb-3 flex items-center gap-3 bg-[#223027] text-white rounded-xl px-4 py-2.5 text-sm">
               <span className="font-semibold">{selected.size} selected</span>
               <div className="flex-1" />
               <button onClick={handleBulkDownload}
@@ -576,7 +606,7 @@ export default function VectorsPage() {
                     <th className="px-4 py-3 w-8">
                       <input type="checkbox" checked={paged.length > 0 && paged.every(v => selected.has(v.id))}
                         onChange={toggleSelectAllOnPage}
-                        className="cursor-pointer accent-[#3D7A72]" />
+                        className="cursor-pointer accent-[#4B6355]" />
                     </th>
                     <th className="text-left px-4 py-3 text-xs font-medium tracking-widest uppercase text-gray-400 w-14">Preview</th>
                     {([
@@ -601,11 +631,12 @@ export default function VectorsPage() {
                 <tbody>
                   {paged.map(v => {
                     const isActive = activeVectorIds.has(v.id)
+                    const activeLabel = activeJobTypeMap[v.id] === 'ml_inference' ? 'Running model' : 'Processing'
                     return (
-                      <tr key={v.id} className={`border-b border-gray-50 transition-colors duration-700 ${highlighted.has(v.id) ? 'bg-[#EEF7F6]' : selected.has(v.id) ? 'bg-[#F4F9F9]' : 'hover:bg-[#F4F9F9]'}`}>
+                      <tr key={v.id} className={`border-b border-gray-50 transition-colors duration-700 ${highlighted.has(v.id) ? 'bg-[#F4F6F1]' : selected.has(v.id) ? 'bg-[#F4F9F9]' : 'hover:bg-[#F4F9F9]'}`}>
                         <td className="px-4 py-3">
                           <input type="checkbox" checked={selected.has(v.id)} onChange={() => toggleSelected(v.id)}
-                            className="cursor-pointer accent-[#3D7A72]" />
+                            className="cursor-pointer accent-[#4B6355]" />
                         </td>
                         {/* Preview column */}
                         <td className="px-4 py-3">
@@ -637,7 +668,7 @@ export default function VectorsPage() {
                         <td className="px-4 py-3 w-36 whitespace-nowrap">
                           <div className="flex items-center gap-1.5">
                             <span className={`text-xs px-2 py-1 rounded-full font-medium inline-flex items-center gap-1.5 ${isActive ? 'bg-amber-50 text-amber-600' : statusBadge[v.status] || 'bg-gray-50 text-gray-500'}`}>
-                              {isActive && <SpinIcon />}{isActive ? 'Processing' : v.status}
+                              {isActive && <SpinIcon />}{isActive ? activeLabel : v.status}
                             </span>
                             {isActive && (
                               <button onClick={() => handleCancelVectorJob(v.id)} disabled={cancellingVec === v.id}
@@ -652,15 +683,15 @@ export default function VectorsPage() {
                         <td className="px-4 py-3 w-32">
                           <div className="flex items-center gap-0.5">
                             <button onClick={() => viewOnMap(v)} title="View on map" disabled={v.status !== 'ready' || isActive}
-                              className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
+                              className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
                               <MapIcon />
                             </button>
                             <button onClick={() => { setSelectedId(v.id); setShowTransform(true) }} title="Reproject" disabled={isActive}
-                              className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
+                              className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
                               <ReprojIcon />
                             </button>
                             <button onClick={() => handleDownload(v.id)} title="Download" disabled={v.status !== 'ready' || isActive}
-                              className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
+                              className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors cursor-pointer disabled:opacity-25 disabled:cursor-default">
                               <DownloadIcon />
                             </button>
                             <button onClick={() => { setDeletingId(v.id); setShowDeleteConfirm(true) }} title="Delete" disabled={isActive || (isDeleting && deletingId === v.id)}
@@ -686,7 +717,7 @@ export default function VectorsPage() {
                   className="px-3 py-1.5 text-xs border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-default">← Prev</button>
                 {Array.from({ length: totalPages }, (_, i) => i + 1).map(p => (
                   <button key={p} onClick={() => setPage(p)}
-                    className={`w-8 h-8 text-xs rounded-lg transition-colors cursor-pointer ${p === page ? 'bg-[#3D7A72] text-white' : 'border border-gray-200 hover:bg-gray-50 text-gray-600'}`}>
+                    className={`w-8 h-8 text-xs rounded-lg transition-colors cursor-pointer ${p === page ? 'bg-[#4B6355] text-white' : 'border border-gray-200 hover:bg-gray-50 text-gray-600'}`}>
                     {p}
                   </button>
                 ))}

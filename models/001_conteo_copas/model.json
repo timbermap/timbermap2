@@ -4,5 +4,19 @@
   "slug": "conteo-copas",
   "pipeline_type": "blob_detection",
   "runner": "workers/ml/runners/blob_detection.py",
-  "gcs_weights_prefix": "models/fccc515f-0b58-4611-8229-fb72c839039b/"
+  "gcs_weights_prefix": "models/fccc515f-0b58-4611-8229-fb72c839039b/",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter)",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "01_MdP_RGB/4_training_model/model.h5",
+    "means": "01_MdP_RGB/3_train_array/normdata_meanarray.npy",
+    "stds": "01_MdP_RGB/3_train_array/normdata_stdarray.npy"
+  },
+  "trained_at": "2025-12-23 14:50",
+  "weights_md5": {
+    "weights": "eb67e88575df958af2c05c38ffada841",
+    "means": "bc34c40383d83e55a39b45f9ab59f1d7",
+    "stds": "a7e5b899346ca45a288ad5b79ffb112a"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
 }

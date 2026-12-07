@@ -1,0 +1,6 @@
+  pipeline blob_detection | inference_config {} | phase2_config {'watershed_threshold': 64} | upd {'is_public': False, 'is_free': False, 'required_gsd_cm': 10.0, 'min_bands': 3, 'image_type_note': 'RGB aerial or satellite orthomosaic'}
+model_id=9892fc03-b343-4461-a84e-4f2868a8ba70
+  weights -> gs://timbermap-data/models/9892fc03-b343-4461-a84e-4f2868a8ba70/weights.h5 (7951384 bytes, md5 f73dc9edb23196bc504a763bc919cabf)
+  means -> gs://timbermap-data/models/9892fc03-b343-4461-a84e-4f2868a8ba70/means.npy (134 bytes, md5 4de0c6599329f069c7f24413d0ab87b9)
+  stds -> gs://timbermap-data/models/9892fc03-b343-4461-a84e-4f2868a8ba70/stds.npy (134 bytes, md5 45d2b67670032065b22a3e6567e057e5)
+   Conteo 12 Meses MdP Previo | public False | phase2 {'watershed_threshold': 64} | artifacts ['weights', 'means', 'stds'] | users 1

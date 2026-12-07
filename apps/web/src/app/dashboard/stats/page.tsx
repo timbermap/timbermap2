@@ -27,10 +27,10 @@ type JobRecord = {
 }
 
 // ── Palette ───────────────────────────────────────────────────────────────────
-const teal    = '#3D7A72'
-const tealLt  = '#6AA8A0'
-const tealXlt = '#A0CECC'
-const tealBg  = '#EEF7F6'
+const teal    = '#4B6355'
+const tealLt  = '#8FAE96'
+const tealXlt = '#D8E3D2'
+const tealBg  = '#F4F6F1'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function fmtHa(ha: number | null | undefined) {
@@ -56,7 +56,6 @@ function fmtNum(n: number) {
 const PIPELINE_LABELS: Record<string, string> = {
   blob_detection: 'Crown detection',
   hough_lines:    'Hough lines',
-  zonal_grid:     'Zonal grid',
 }
 
 // ── Period helpers ────────────────────────────────────────────────────────────

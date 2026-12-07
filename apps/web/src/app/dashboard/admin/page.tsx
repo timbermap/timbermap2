@@ -17,12 +17,14 @@ type ModelStat = {
 type Model = {
   id: string; name: string; slug: string; description: string
   pipeline_type: string; version: string; is_active: boolean
+  is_free: boolean; is_public: boolean
   output_types: string[]; inference_config: Record<string,unknown>
   phase2_config: Record<string,unknown>
   required_vector_input: Record<string,unknown> | null
   required_gsd_cm: number | null; image_type_note: string | null
   user_count: number; job_count: number; artifact_count: number
   artifacts?: Artifact[]
+  product_card?: Record<string, unknown> | null
 }
 type Artifact = {
   id: string; artifact_key: string; gcs_path: string
@@ -40,6 +42,8 @@ type UserDetail = User & {
   plan_expires_at: string | null; is_organization: boolean
   storage_limit_gb_override: number | null; weekly_job_limit_override: number | null
   tier_storage_limit_gb: number | null; tier_weekly_job_limit: number | null
+  teams_enabled_override: boolean | null; aliases_enabled_override: boolean | null
+  teams_enabled: boolean; aliases_enabled: boolean
   stats: Record<string,number>
   account_stats: { image_count: number; job_count: number; storage_bytes: number }
   teammates: { id: string; clerk_id: string; email: string; username: string; org_role: string | null }[]
@@ -52,7 +56,7 @@ type UserDetail = User & {
 const tierLabel: Record<string, string> = { custom: 'Custom', pro: 'Pro', basic: 'Basic' }
 const tierClass: Record<string, string> = {
   custom: 'bg-violet-50 text-violet-600 border-violet-200',
-  pro:    'bg-[#EEF7F6] text-[#3D7A72] border-[#A0CECC]',
+  pro:    'bg-[#F4F6F1] text-[#4B6355] border-[#D8E3D2]',
   basic:  'bg-gray-100 text-gray-500 border-gray-200',
 }
 function StorageBar({ bytes, limitGb }: { bytes: number; limitGb: number | null }) {
@@ -67,7 +71,7 @@ function StorageBar({ bytes, limitGb }: { bytes: number; limitGb: number | null 
         {over && <span className="text-red-500 font-medium">over limit</span>}
       </div>
       <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden">
-        <div className={`h-full rounded-full ${over ? 'bg-red-400' : 'bg-[#6AA8A0]'}`} style={{ width: `${pct}%` }} />
+        <div className={`h-full rounded-full ${over ? 'bg-red-400' : 'bg-[#8FAE96]'}`} style={{ width: `${pct}%` }} />
       </div>
     </div>
   )
@@ -75,8 +79,8 @@ function StorageBar({ bytes, limitGb }: { bytes: number; limitGb: number | null 
 type AdminJob = {
   id: string; type: string; status: string; message: string | null
   created_at: string; started_at: string | null; finished_at: string | null
-  email: string; username: string; model_name?: string
-  image_filename?: string; area_ha_processed?: number
+  email: string; username: string; user_label: string; owner_clerk_id: string; model_name?: string
+  image_filename?: string; area_ha_processed?: number; pipeline_type?: string | null
 }
 type UpgradeRequest = {
   id: string; status: string; message: string; created_at: string
@@ -91,7 +95,7 @@ type AdminImage = {
 type AdminVector = {
   id: string; filename: string; status: string; created_at: string
   email: string; username: string; gcs_path: string; clerk_id: string
-  epsg: string | null; file_size_bytes: number | null
+  epsg: string | null; file_size_bytes: number | null; area_ha: number | null
 }
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
@@ -139,15 +143,15 @@ function fmtDate(iso: string | null) {
 const statusCfg: Record<string,string> = {
   queued:  'bg-gray-100 text-gray-600',
   running: 'bg-blue-50 text-blue-700',
-  done:    'bg-[#EEF7F6] text-[#3D7A72]',
+  done:    'bg-[#F4F6F1] text-[#4B6355]',
   failed:  'bg-red-50 text-red-600',
 }
 const pipelineLabel: Record<string,string> = {
-  blob_detection: 'Object Detection', hough_lines: 'Line Detection', zonal_grid: 'Zonal Analysis',
+  blob_detection: 'Object Detection', hough_lines: 'Line Detection',
 }
 
 // ── Stat card ─────────────────────────────────────────────────────────────────
-function StatCard({ label, value, sub, color = 'text-[#3D7A72]' }: {
+function StatCard({ label, value, sub, color = 'text-[#4B6355]' }: {
   label: string; value: string | number; sub?: string; color?: string
 }) {
   return (
@@ -206,13 +210,13 @@ function OverviewTab({ clerkId, api }: { clerkId: string; api: string }) {
                     <span className="text-sm font-medium text-gray-700">{m.name}</span>
                     <div className="flex items-center gap-3">
                       <span className="text-xs text-gray-400">{m.done_jobs} jobs · {m.failed_jobs} failed</span>
-                      <span className="text-sm font-semibold text-[#3D7A72] tabular-nums w-20 text-right">
+                      <span className="text-sm font-semibold text-[#4B6355] tabular-nums w-20 text-right">
                         {m.total_ha_processed.toFixed(1)} ha
                       </span>
                     </div>
                   </div>
                   <div className="w-full bg-gray-100 rounded-full h-2">
-                    <div className="h-2 bg-[#6AA8A0] rounded-full transition-all" style={{ width: `${pct}%` }} />
+                    <div className="h-2 bg-[#8FAE96] rounded-full transition-all" style={{ width: `${pct}%` }} />
                   </div>
                 </div>
               )
@@ -271,6 +275,61 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
 
   useEffect(() => { fetchModels() }, [fetchModels])
 
+  // Product Card fields — list-type ones are edited as one item per line
+  // and joined/split on save/load; every other field is plain text.
+  const CARD_LIST_FIELDS = new Set(['industries', 'use_cases', 'metrics_delivered', 'known_limitations'])
+  const CARD_SECTIONS: { section: string; fields: { key: string; label: string; rows?: number; placeholder?: string }[] }[] = [
+    { section: 'Positioning', fields: [
+      { key: 'product_name', label: 'Product name (commercial)' },
+      { key: 'value_prop', label: 'One-line value proposition' },
+      { key: 'industries', label: 'Industries (one per line)', rows: 3 },
+      { key: 'target_user', label: 'Target user / buyer' },
+    ]},
+    { section: 'Value & use cases', fields: [
+      { key: 'problem_solved', label: 'Problem solved', rows: 2 },
+      { key: 'business_value', label: 'Business value', rows: 2 },
+      { key: 'why_use_it', label: 'Why use it (vs. manual/GIS)', rows: 2 },
+      { key: 'use_cases', label: 'Use cases (one per line)', rows: 3 },
+    ]},
+    { section: 'Functionality', fields: [
+      { key: 'what_it_does', label: 'What it does', rows: 3 },
+      { key: 'what_it_does_not', label: 'What it does NOT do', rows: 2 },
+    ]},
+    { section: 'Inputs', fields: [
+      { key: 'required_inputs', label: 'Required inputs' },
+      { key: 'input_quality_requirements', label: 'Input quality requirements', rows: 2 },
+      { key: 'preflight_check', label: 'Pre-flight quality check' },
+    ]},
+    { section: 'Processing & outputs', fields: [
+      { key: 'processing_method', label: 'Processing method (no unnecessary IP detail)', rows: 3 },
+      { key: 'outputs_detail', label: 'Outputs (formats/detail)', rows: 2 },
+      { key: 'metrics_delivered', label: 'Metrics delivered (one per line)', rows: 3 },
+    ]},
+    { section: 'Accuracy & QA', fields: [
+      { key: 'accuracy_performance', label: 'Accuracy / performance', rows: 3 },
+      { key: 'validation_method', label: 'Validation method', rows: 2 },
+      { key: 'confidence_qa', label: 'Confidence / QA approach', rows: 2 },
+    ]},
+    { section: 'Limitations & fit', fields: [
+      { key: 'known_limitations', label: 'Known limitations (one per line)', rows: 3 },
+      { key: 'recommended_conditions', label: 'Recommended conditions', rows: 2 },
+      { key: 'unsupported_conditions', label: 'Unsupported conditions', rows: 2 },
+    ]},
+    { section: 'Scale & delivery', fields: [
+      { key: 'scale_performance', label: 'Scale & performance', rows: 2 },
+      { key: 'delivery_integration', label: 'Delivery & integration', rows: 2 },
+      { key: 'data_security_ownership', label: 'Data security & ownership', rows: 2 },
+    ]},
+    { section: 'Commercial', fields: [
+      { key: 'commercial_model', label: 'Commercial model', rows: 2 },
+      { key: 'proof_example', label: 'Proof / example caption' },
+      { key: 'upgrade_path', label: 'Upgrade path', rows: 2 },
+    ]},
+  ]
+  const EMPTY_CARD: Record<string, string> = Object.fromEntries(
+    CARD_SECTIONS.flatMap(s => s.fields.map(f => [f.key, '']))
+  )
+
   // Form state (edit-only — models are created via the models/ folder + DB flow, not this panel)
   const [form, setForm] = useState({
     name: '', slug: '', description: '', pipeline_type: 'blob_detection',
@@ -278,6 +337,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
     inference_config: '{}', phase2_config: '{}', required_vector_input: '',
     required_gsd_cm: '', image_type_note: '',
   })
+  const [card, setCard] = useState<Record<string, string>>(EMPTY_CARD)
 
   function openEdit(m: Model) {
     setSelected(m)
@@ -291,12 +351,27 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
       required_gsd_cm: m.required_gsd_cm != null ? String(m.required_gsd_cm) : '',
       image_type_note: m.image_type_note || '',
     })
+    const savedCard = (m.product_card || {}) as Record<string, unknown>
+    const nextCard = { ...EMPTY_CARD }
+    for (const key of Object.keys(EMPTY_CARD)) {
+      const val = savedCard[key]
+      if (Array.isArray(val)) nextCard[key] = val.join('\n')
+      else if (typeof val === 'string') nextCard[key] = val
+    }
+    setCard(nextCard)
   }
 
   async function handleSave() {
     if (!selected) return
     setSaving(true)
     try {
+      const product_card: Record<string, string | string[]> = {}
+      for (const key of Object.keys(card)) {
+        if (!card[key].trim()) continue
+        product_card[key] = CARD_LIST_FIELDS.has(key)
+          ? card[key].split('\n').map(s => s.trim()).filter(Boolean)
+          : card[key].trim()
+      }
       const body = {
         ...form,
         output_types: JSON.parse(form.output_types),
@@ -304,6 +379,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
         phase2_config: JSON.parse(form.phase2_config),
         required_vector_input: form.required_vector_input.trim() ? JSON.parse(form.required_vector_input) : null,
         required_gsd_cm: form.required_gsd_cm.trim() ? Number(form.required_gsd_cm) : null,
+        product_card,
       }
       const url    = `${api}/superadmin/models/${selected.id}`
       const method = 'PUT'
@@ -317,6 +393,25 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
     await fetch(`${api}/superadmin/models/${m.id}`, {
       method: 'PUT', headers: { ...h, 'Content-Type': 'application/json' },
       body: JSON.stringify({ is_active: !m.is_active }),
+    })
+    fetchModels()
+  }
+
+  async function handleToggleFree(m: Model) {
+    await fetch(`${api}/superadmin/models/${m.id}`, {
+      method: 'PUT', headers: { ...h, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_free: !m.is_free }),
+    })
+    fetchModels()
+  }
+
+  // is_public controls whether a model appears in the catalog at all —
+  // false means "custom": still assignable and runnable via per-user
+  // grants, just never listed for anyone browsing.
+  async function handleTogglePublic(m: Model) {
+    await fetch(`${api}/superadmin/models/${m.id}`, {
+      method: 'PUT', headers: { ...h, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_public: !m.is_public }),
     })
     fetchModels()
   }
@@ -355,7 +450,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
         <table className="w-full text-sm">
           <thead><tr className="border-b border-gray-100 bg-gray-50/60">
-            {['Name','Pipeline','Version','Users','Jobs','Artifacts','Status','Actions'].map(h => (
+            {['Name','Pipeline','Version','Users','Jobs','Artifacts','Access','Status','Actions'].map(h => (
               <th key={h} className="text-left px-4 py-3 text-xs font-medium tracking-widest uppercase text-gray-400">{h}</th>
             ))}
           </tr></thead>
@@ -371,19 +466,31 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <td className="px-4 py-3 text-xs text-gray-500">{m.user_count}</td>
                 <td className="px-4 py-3 text-xs text-gray-500">{m.job_count}</td>
                 <td className="px-4 py-3">
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${m.artifact_count >= 3 ? 'bg-[#EEF7F6] text-[#3D7A72]' : 'bg-amber-50 text-amber-600'}`}>
+                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${m.artifact_count >= 3 ? 'bg-[#F4F6F1] text-[#4B6355]' : 'bg-amber-50 text-amber-600'}`}>
                     {m.artifact_count >= 3 ? `${m.artifact_count} artifacts` : `${m.artifact_count}/3`}
                   </span>
                 </td>
                 <td className="px-4 py-3">
+                  <div className="flex items-center gap-1.5">
+                    <button onClick={() => handleToggleFree(m)} title="Click to toggle Free/Pro"
+                      className={`text-xs px-2 py-1 rounded-full font-medium transition-colors ${m.is_free ? 'bg-[#F4F6F1] text-[#4B6355] hover:bg-amber-50 hover:text-amber-600' : 'bg-amber-50 text-amber-600 hover:bg-[#F4F6F1] hover:text-[#4B6355]'}`}>
+                      {m.is_free ? 'Free' : 'Pro'}
+                    </button>
+                    <button onClick={() => handleTogglePublic(m)} title="Public models appear in the catalog. Custom models are hidden — only assigned users can see and run them."
+                      className={`text-xs px-2 py-1 rounded-full font-medium transition-colors ${m.is_public ? 'bg-gray-100 text-gray-500 hover:bg-violet-50 hover:text-violet-600' : 'bg-violet-50 text-violet-600 hover:bg-gray-100 hover:text-gray-500'}`}>
+                      {m.is_public ? 'Public' : 'Custom'}
+                    </button>
+                  </div>
+                </td>
+                <td className="px-4 py-3">
                   <button onClick={() => handleToggleActive(m)}
-                    className={`text-xs px-2.5 py-1 rounded-full font-medium transition-colors ${m.is_active ? 'bg-[#EEF7F6] text-[#3D7A72] hover:bg-red-50 hover:text-red-600' : 'bg-gray-100 text-gray-500 hover:bg-[#EEF7F6] hover:text-[#3D7A72]'}`}>
+                    className={`text-xs px-2.5 py-1 rounded-full font-medium transition-colors ${m.is_active ? 'bg-[#F4F6F1] text-[#4B6355] hover:bg-red-50 hover:text-red-600' : 'bg-gray-100 text-gray-500 hover:bg-[#F4F6F1] hover:text-[#4B6355]'}`}>
                     {m.is_active ? 'Active' : 'Inactive'}
                   </button>
                 </td>
                 <td className="px-4 py-3">
                   <button onClick={() => openEdit(m)}
-                    className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors">
+                    className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
                     <EditIcon />Edit
                   </button>
                 </td>
@@ -416,16 +523,20 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                     <label className="text-xs font-medium text-gray-500 block mb-1">{f.label}</label>
                     <input value={form[f.key as keyof typeof form]}
                       onChange={e => setForm(p => ({ ...p, [f.key]: e.target.value }))}
-                      className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] transition-all" />
+                      className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all" />
                   </div>
                 ))}
                 <div>
                   <label className="text-xs font-medium text-gray-500 block mb-1">Pipeline type</label>
                   <select value={form.pipeline_type} onChange={e => setForm(p => ({ ...p, pipeline_type: e.target.value }))}
-                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] transition-all">
+                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all">
                     <option value="blob_detection">blob_detection</option>
                     <option value="hough_lines">hough_lines</option>
-                    <option value="zonal_grid">zonal_grid</option>
+                    <option value="landcover_segmentation">landcover_segmentation</option>
+                    <option value="vegetation_gaps">vegetation_gaps</option>
+                    <option value="crop_rows">crop_rows</option>
+                    <option value="change_detection">change_detection</option>
+                    <option value="stand_delineation">stand_delineation</option>
                   </select>
                 </div>
               </div>
@@ -434,7 +545,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <label className="text-xs font-medium text-gray-500 block mb-1">Description</label>
                 <textarea value={form.description} rows={2}
                   onChange={e => setForm(p => ({ ...p, description: e.target.value }))}
-                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] transition-all resize-none" />
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all resize-none" />
               </div>
 
               <div className="grid grid-cols-2 gap-4">
@@ -443,14 +554,14 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                   <input type="number" step="0.1" value={form.required_gsd_cm}
                     placeholder="e.g. 10 — empty if not resolution-sensitive"
                     onChange={e => setForm(p => ({ ...p, required_gsd_cm: e.target.value }))}
-                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] transition-all" />
+                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all" />
                 </div>
                 <div>
                   <label className="text-xs font-medium text-gray-500 block mb-1">Image type note</label>
                   <input value={form.image_type_note}
                     placeholder="e.g. RGB drone orthomosaic"
                     onChange={e => setForm(p => ({ ...p, image_type_note: e.target.value }))}
-                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#6AA8A0] transition-all" />
+                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all" />
                 </div>
               </div>
               <p className="text-xs text-gray-300 -mt-3">
@@ -462,7 +573,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
               <div>
                 <label className="text-xs font-medium text-gray-500 block mb-1">Output types (JSON array)</label>
                 <input value={form.output_types} onChange={e => setForm(p => ({ ...p, output_types: e.target.value }))}
-                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#6AA8A0] transition-all" />
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm font-mono focus:outline-none focus:border-[#8FAE96] transition-all" />
               </div>
 
               {[
@@ -473,7 +584,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                   <label className="text-xs font-medium text-gray-500 block mb-1">{f.label}</label>
                   <textarea value={form[f.key as keyof typeof form]} rows={4}
                     onChange={e => setForm(p => ({ ...p, [f.key]: e.target.value }))}
-                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#6AA8A0] transition-all resize-none" />
+                    className="w-full border border-gray-200 rounded-xl px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#8FAE96] transition-all resize-none" />
                 </div>
               ))}
 
@@ -489,7 +600,39 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <textarea value={form.required_vector_input} rows={3}
                   placeholder="(leave empty — this model doesn't require a specific vector input)"
                   onChange={e => setForm(p => ({ ...p, required_vector_input: e.target.value }))}
-                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#6AA8A0] transition-all resize-none" />
+                  className="w-full border border-gray-200 rounded-xl px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#8FAE96] transition-all resize-none" />
+              </div>
+
+              {/* Product Card — shown on the public model page + catalog */}
+              <div className="pt-2 border-t border-gray-100">
+                <p className="text-sm font-semibold text-[#223027] mb-1">Product Card</p>
+                <p className="text-xs text-gray-400 mb-4">
+                  Structured commercial/technical content shown on this model&apos;s public page and description.
+                  Leave any field empty to hide that section on the public page.
+                </p>
+                <div className="space-y-5">
+                  {CARD_SECTIONS.map(sec => (
+                    <div key={sec.section}>
+                      <p className="text-[11px] font-semibold tracking-widest uppercase text-[#8FAE96] mb-2">{sec.section}</p>
+                      <div className="space-y-3">
+                        {sec.fields.map(f => (
+                          <div key={f.key}>
+                            <label className="text-xs font-medium text-gray-500 block mb-1">{f.label}</label>
+                            {f.rows ? (
+                              <textarea value={card[f.key]} rows={f.rows}
+                                onChange={e => setCard(p => ({ ...p, [f.key]: e.target.value }))}
+                                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all resize-none" />
+                            ) : (
+                              <input value={card[f.key]}
+                                onChange={e => setCard(p => ({ ...p, [f.key]: e.target.value }))}
+                                className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#8FAE96] transition-all" />
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {/* Artifacts section — only for existing models */}
@@ -515,9 +658,10 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                   {/* Upload new artifact */}
                   <div className="flex gap-2">
                     <select value={uploadKey} onChange={e => setUploadKey(e.target.value)}
-                      className="border border-gray-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-[#6AA8A0] transition-all">
+                      className="border border-gray-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-[#8FAE96] transition-all">
                       <option value="">Select artifact...</option>
-                      <option value="weights">weights (.h5)</option>
+                      <option value="weights">weights (.h5 — Keras models)</option>
+                      <option value="weights_pth">weights_pth (.pth — PyTorch models)</option>
                       <option value="means">means (.npy)</option>
                       <option value="stds">stds (.npy)</option>
                       <option value="sample_image_small">sample image — small (catalog thumbnail)</option>
@@ -525,7 +669,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
                     </select>
                     <button onClick={() => uploadKey && fileRef.current?.click()}
                       disabled={!uploadKey || uploading}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs bg-[#3D7A72] text-white rounded-xl hover:bg-[#2A5750] transition-colors disabled:opacity-50">
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs bg-[#4B6355] text-white rounded-xl hover:bg-[#405448] transition-colors disabled:opacity-50">
                       {uploading ? <><SpinIcon />Uploading...</> : <><UploadIcon />Upload</>}
                     </button>
                     <input ref={fileRef} type="file" className="hidden"
@@ -541,7 +685,7 @@ function ModelsTab({ clerkId, api }: { clerkId: string; api: string }) {
 
             <div className="flex gap-2 px-6 pb-5">
               <button onClick={handleSave} disabled={saving}
-                className="flex-1 bg-[#3D7A72] text-white py-2.5 rounded-xl text-sm font-medium hover:bg-[#2A5750] transition-colors disabled:opacity-50 shadow-sm">
+                className="flex-1 bg-[#4B6355] text-white py-2.5 rounded-xl text-sm font-medium hover:bg-[#405448] transition-colors disabled:opacity-50 shadow-sm">
                 {saving ? 'Saving...' : 'Save changes'}
               </button>
               <button onClick={() => setSelected(null)}
@@ -568,6 +712,7 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
   const [savingExpiration, setSavingExpiration] = useState(false)
   const [limitsEdit, setLimitsEdit] = useState({ storage: '', jobs: '' })
   const [savingLimits, setSavingLimits] = useState(false)
+  const [savingFeatures, setSavingFeatures] = useState(false)
   const [savingTier, setSavingTier] = useState(false)
   const [confirmModal, setConfirmModal] = useState<{ title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => void } | null>(null)
   const [deleteModalUser, setDeleteModalUser] = useState<UserDetail | null>(null)
@@ -695,6 +840,21 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
     } finally { setSavingLimits(false) }
   }
 
+  async function saveFeatures(user: UserDetail, field: 'teams_enabled' | 'aliases_enabled', value: boolean | null) {
+    setSavingFeatures(true)
+    try {
+      await fetch(`${api}/superadmin/users/${user.clerk_id}/features`, {
+        method: 'PUT', headers: { ...h, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          teams_enabled: field === 'teams_enabled' ? value : user.teams_enabled_override,
+          aliases_enabled: field === 'aliases_enabled' ? value : user.aliases_enabled_override,
+        }),
+      })
+      const d = await fetch(`${api}/superadmin/users/${user.clerk_id}`, { headers: h }).then(r => r.json())
+      setSelected(d)
+    } finally { setSavingFeatures(false) }
+  }
+
   if (loading) return <div className="flex items-center gap-2 text-gray-400 py-8"><SpinIcon />Loading...</div>
 
   const q = search.trim().toLowerCase()
@@ -711,7 +871,7 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
         <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-300"><SearchIcon /></div>
         <input value={search} onChange={e => { setSearch(e.target.value); setPage(1) }}
           placeholder="Search by email or username..."
-          className="pl-8 pr-3 py-2 text-sm border border-gray-200 rounded-xl w-full focus:outline-none focus:border-[#6AA8A0]" />
+          className="pl-8 pr-3 py-2 text-sm border border-gray-200 rounded-xl w-full focus:outline-none focus:border-[#8FAE96]" />
       </div>
 
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
@@ -728,7 +888,7 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
               const isOpen = selected?.id === u.id
               return (
               <Fragment key={u.id}>
-              <tr className={`border-b border-gray-50 hover:bg-[#F4F9F9] transition-colors cursor-pointer ${isOpen ? 'bg-[#EEF7F6]' : ''}`}
+              <tr className={`border-b border-gray-50 hover:bg-[#F4F9F9] transition-colors cursor-pointer ${isOpen ? 'bg-[#F4F6F1]' : ''}`}
                 onClick={() => toggleUser(u)}>
                 <td className="px-4 py-3">
                   <p className="font-medium text-gray-900 text-sm truncate max-w-[150px]">{u.email}</p>
@@ -742,7 +902,7 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <td className="px-4 py-3 text-xs text-gray-500">{u.image_count}</td>
                 <td className="px-4 py-3 text-xs text-gray-500">{u.job_count}</td>
                 <td className="px-4 py-3 text-xs text-gray-500">{fmtBytes(u.storage_bytes)}</td>
-                <td className="px-4 py-3 text-xs text-[#6AA8A0]">{isOpen ? 'Hide ↑' : 'View ↓'}</td>
+                <td className="px-4 py-3 text-xs text-[#8FAE96]">{isOpen ? 'Hide ↑' : 'View ↓'}</td>
               </tr>
               {isOpen && (
                 <tr>
@@ -785,10 +945,10 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <span className="text-xs text-gray-400 flex-shrink-0">Plan expires</span>
                 <input type="date" value={expirationEdit}
                   onChange={e => setExpirationEdit(e.target.value)}
-                  className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white focus:outline-none focus:border-[#6AA8A0]" />
+                  className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white focus:outline-none focus:border-[#8FAE96]" />
                 <button onClick={() => savePlanExpiration(selected, expirationEdit)}
                   disabled={savingExpiration || expirationEdit === (selected.plan_expires_at || '')}
-                  className="text-xs px-2.5 py-1 rounded-lg bg-[#3D7A72] text-white font-medium disabled:opacity-40 hover:bg-[#2A5750] transition-colors">
+                  className="text-xs px-2.5 py-1 rounded-lg bg-[#4B6355] text-white font-medium disabled:opacity-40 hover:bg-[#405448] transition-colors">
                   {savingExpiration ? '...' : 'Save'}
                 </button>
                 {selected.plan_expires_at && (
@@ -803,16 +963,44 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <span className="text-xs text-gray-400 flex-shrink-0">Custom limits</span>
                 <input type="number" min="0" placeholder={selected.tier_storage_limit_gb != null ? `${selected.tier_storage_limit_gb} GB (tier)` : 'unlimited'}
                   value={limitsEdit.storage} onChange={e => setLimitsEdit(v => ({ ...v, storage: e.target.value }))}
-                  className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white w-32 focus:outline-none focus:border-[#6AA8A0]" />
+                  className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white w-32 focus:outline-none focus:border-[#8FAE96]" />
                 <span className="text-xs text-gray-300">GB storage</span>
                 <input type="number" min="0" placeholder={selected.tier_weekly_job_limit != null ? `${selected.tier_weekly_job_limit} (tier)` : 'unlimited'}
                   value={limitsEdit.jobs} onChange={e => setLimitsEdit(v => ({ ...v, jobs: e.target.value }))}
-                  className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white w-24 focus:outline-none focus:border-[#6AA8A0]" />
+                  className="text-xs border border-gray-200 rounded-lg px-2 py-1 bg-white w-24 focus:outline-none focus:border-[#8FAE96]" />
                 <span className="text-xs text-gray-300">jobs/week</span>
                 <button onClick={() => saveLimits(selected)} disabled={savingLimits}
-                  className="text-xs px-2.5 py-1 rounded-lg bg-[#3D7A72] text-white font-medium disabled:opacity-40 hover:bg-[#2A5750] transition-colors ml-auto">
+                  className="text-xs px-2.5 py-1 rounded-lg bg-[#4B6355] text-white font-medium disabled:opacity-40 hover:bg-[#405448] transition-colors ml-auto">
                   {savingLimits ? '...' : 'Save'}
                 </button>
+              </div>
+              <div className="flex items-center gap-4 mb-3 bg-gray-50 rounded-xl px-3 py-2 flex-wrap">
+                <span className="text-xs text-gray-400 flex-shrink-0">Features</span>
+                {([
+                  { key: 'teams_enabled' as const, label: 'Teams', override: selected.teams_enabled_override },
+                  { key: 'aliases_enabled' as const, label: 'Share account', override: selected.aliases_enabled_override },
+                ]).map(f => (
+                  <div key={f.key} className="flex items-center gap-1.5">
+                    <span className="text-xs text-gray-500">{f.label}</span>
+                    <div className="flex rounded-lg border border-gray-200 overflow-hidden">
+                      {([
+                        { v: null, label: 'Default' },
+                        { v: true, label: 'On' },
+                        { v: false, label: 'Off' },
+                      ]).map(opt => (
+                        <button key={String(opt.v)} disabled={savingFeatures}
+                          onClick={() => saveFeatures(selected, f.key, opt.v)}
+                          className={`text-xs px-2 py-1 disabled:opacity-40 transition-colors ${
+                            f.override === opt.v
+                              ? 'bg-[#4B6355] text-white'
+                              : 'bg-white text-gray-500 hover:bg-gray-100'
+                          }`}>
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
               </div>
               <p className="text-xs text-gray-300 mb-1.5">This user's own activity</p>
               <div className="grid grid-cols-3 gap-2 mb-3">
@@ -822,7 +1010,7 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
                   { label: 'Failed', value: selected.stats.jobs_failed },
                 ].map(s => (
                   <div key={s.label} className="bg-gray-50 rounded-xl p-3 text-center">
-                    <p className="text-lg font-light text-[#3D7A72] tabular-nums">{s.value}</p>
+                    <p className="text-lg font-light text-[#4B6355] tabular-nums">{s.value}</p>
                     <p className="text-xs text-gray-400">{s.label}</p>
                   </div>
                 ))}
@@ -879,8 +1067,8 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
                       <button onClick={() => toggleModel(selected, m.id, hasAccess)}
                         className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-xl font-medium border transition-all ${
                           hasAccess
-                            ? 'bg-[#EEF7F6] text-[#3D7A72] border-[#A0CECC] hover:bg-red-50 hover:text-red-600 hover:border-red-200'
-                            : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-[#EEF7F6] hover:text-[#3D7A72] hover:border-[#A0CECC]'
+                            ? 'bg-[#F4F6F1] text-[#4B6355] border-[#D8E3D2] hover:bg-red-50 hover:text-red-600 hover:border-red-200'
+                            : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-[#F4F6F1] hover:text-[#4B6355] hover:border-[#D8E3D2]'
                         }`}>
                         {hasAccess ? <><CheckIcon />Enabled</> : 'Enable'}
                       </button>
@@ -955,7 +1143,7 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
               </button>
               <button onClick={confirmModal.onConfirm}
                 className={`flex-1 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                  confirmModal.danger ? 'bg-red-500 hover:bg-red-600 text-white' : 'bg-[#3D7A72] hover:bg-[#2A5750] text-white'
+                  confirmModal.danger ? 'bg-red-500 hover:bg-red-600 text-white' : 'bg-[#4B6355] hover:bg-[#405448] text-white'
                 }`}>
                 {confirmModal.confirmLabel}
               </button>
@@ -994,21 +1182,52 @@ function UsersTab({ clerkId, api }: { clerkId: string; api: string }) {
 }
 
 // ── Tab: Jobs ─────────────────────────────────────────────────────────────────
+const DownloadSmallIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5">
+    <path d="M10 3a.75.75 0 0 1 .75.75v8.69l2.72-2.72a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 1 1 1.06-1.06l2.72 2.72V3.75A.75.75 0 0 1 10 3Z"/>
+    <path d="M3.75 14a.75.75 0 0 1 .75.75v1.5c0 .14.11.25.25.25h10.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 15.25 18.5H4.75A1.75 1.75 0 0 1 3 16.75v-1.5A.75.75 0 0 1 3.75 14Z"/>
+  </svg>
+)
 function AdminJobsTab({ clerkId, api }: { clerkId: string; api: string }) {
   const [jobs, setJobs]           = useState<AdminJob[]>([])
   const [loading, setLoading]     = useState(true)
   const [statusFilter, setStatusFilter] = useState('')
+  const [query, setQuery]         = useState('')
+  const [page, setPage]           = useState(1)
   const [acting, setActing]       = useState<string | null>(null)
+  const [openJob, setOpenJob]     = useState<string | null>(null)
+  const [jobOutputs, setJobOutputs] = useState<Record<string, { label: string; download_url: string | null; file_size_bytes: number | null }[]>>({})
   const h = { 'x-clerk-id': clerkId }
+  const JOBS_PAGE_SIZE = 20
+
+  // Outputs are fetched with the owner's clerk_id: the endpoint only serves
+  // files for the job's owner, same reason as View on map.
+  async function toggleOutputs(job: AdminJob) {
+    if (openJob === job.id) { setOpenJob(null); return }
+    setOpenJob(job.id)
+    if (jobOutputs[job.id]) return
+    const r = await fetch(`${api}/jobs/${job.id}/outputs?clerk_id=${job.owner_clerk_id}`)
+    const d = await r.json()
+    setJobOutputs(prev => ({ ...prev, [job.id]: (d.outputs || []).filter((o: { download_url: string | null }) => o.download_url) }))
+  }
+  const totalPages = Math.max(1, Math.ceil(jobs.length / JOBS_PAGE_SIZE))
+  const curPage = Math.min(page, totalPages)
+  const pagedJobs = jobs.slice((curPage - 1) * JOBS_PAGE_SIZE, curPage * JOBS_PAGE_SIZE)
 
   const fetchJobs = useCallback(() => {
-    const qs = statusFilter ? `?status=${statusFilter}&limit=100` : '?limit=100'
-    fetch(`${api}/superadmin/jobs${qs}`, { headers: h })
+    const params = new URLSearchParams({ limit: '500' })
+    if (statusFilter) params.set('status', statusFilter)
+    if (query.trim()) params.set('q', query.trim())
+    fetch(`${api}/superadmin/jobs?${params.toString()}`, { headers: h })
       .then(r => r.json()).then(d => setJobs(d.jobs || []))
       .finally(() => setLoading(false))
-  }, [clerkId, api, statusFilter])
+  }, [clerkId, api, statusFilter, query])
 
-  useEffect(() => { fetchJobs() }, [fetchJobs])
+  // Debounced so typing a name doesn't fire a request per keystroke.
+  useEffect(() => {
+    const t = setTimeout(() => fetchJobs(), 250)
+    return () => clearTimeout(t)
+  }, [fetchJobs])
 
   async function handleCancel(jobId: string) {
     setActing(jobId)
@@ -1027,6 +1246,43 @@ function AdminJobsTab({ clerkId, api }: { clerkId: string; api: string }) {
     setActing(jobId)
     await fetch(`${api}/superadmin/jobs/${jobId}/retry`, { method: 'POST', headers: h })
     fetchJobs(); setActing(null)
+  }
+
+  // Same hand-off the jobs page uses: stash the job's visualizable outputs in
+  // sessionStorage and open the map, which renders whatever is there.
+  async function handleViewOnMap(job: AdminJob) {
+    setActing(job.id)
+    try {
+      // Tile URLs embed the clerk_id we pass here and the tiles endpoint only
+      // serves the job's owner — so use the owner's id, not the admin's.
+      const r = await fetch(`${api}/jobs/${job.id}/outputs?clerk_id=${job.owner_clerk_id}`)
+      const d = await r.json()
+      const outputs: { id: string; label: string; output_type: string; layer_type: string | null; is_visualizable: boolean;
+        view_url: string | null; tiles_url?: string | null; download_url: string | null; epsg: number | null; bbox: number[] | null }[] = d.outputs || []
+      const entries = outputs
+        .filter(o => o.is_visualizable && (o.view_url || o.tiles_url))
+        .map(o => ({
+          id: o.id, name: o.label,
+          type: o.layer_type === 'vector_tiles' ? 'tiles' : o.layer_type,
+          output_type: o.output_type,
+          cog_url: o.layer_type === 'raster' ? o.view_url : undefined,
+          geojson_url: o.layer_type === 'vector' ? o.view_url : undefined,
+          tiles_url: o.layer_type === 'vector_tiles' ? o.tiles_url : undefined,
+          epsg: o.epsg, bbox: o.bbox ?? null, opacity: 0.85, visible: true,
+          download_url: o.download_url,
+        }))
+      // The input image underneath the results, when the job has one.
+      const lr = await fetch(`${api}/superadmin/jobs/${job.id}/input-layer`, { headers: h })
+      const ld = await lr.json()
+      if (ld.layer) entries.unshift({ ...ld.layer, opacity: 0.85, visible: true, epsg: null, download_url: null } as typeof entries[number])
+      sessionStorage.setItem('ml_outputs', JSON.stringify(entries))
+      sessionStorage.setItem('ml_outputs_pending', '1')
+      sessionStorage.setItem('ml_outputs_job_label', `${job.model_name || job.type}${job.image_filename ? ' — ' + job.image_filename : ''}`)
+      window.location.href = '/dashboard/map'
+    } catch (e) {
+      console.error(e)
+      setActing(null)
+    }
   }
 
   async function handleEdit(job: AdminJob) {
@@ -1053,17 +1309,24 @@ function AdminJobsTab({ clerkId, api }: { clerkId: string; api: string }) {
   return (
     <div className="space-y-4">
       {/* Filters */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-3 flex-wrap">
+        <input
+          type="text"
+          value={query}
+          onChange={e => { setLoading(true); setPage(1); setQuery(e.target.value) }}
+          placeholder="Buscar por usuario, email, modelo o imagen..."
+          className="text-xs px-3 py-1.5 rounded-xl border border-gray-200 bg-white w-72 focus:outline-none focus:border-[#8FAE96]"
+        />
         {['', 'running', 'queued', 'done', 'failed'].map(s => (
-          <button key={s} onClick={() => { setStatusFilter(s); setLoading(true) }}
+          <button key={s} onClick={() => { setStatusFilter(s); setPage(1); setLoading(true) }}
             className={`text-xs px-3 py-1.5 rounded-xl font-medium border transition-colors ${
-              statusFilter === s ? 'bg-[#3D7A72] text-white border-[#3D7A72]' : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
+              statusFilter === s ? 'bg-[#4B6355] text-white border-[#4B6355]' : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
             }`}>
             {s || 'All'}
           </button>
         ))}
         <button onClick={() => { setLoading(true); fetchJobs() }}
-          className="ml-auto text-xs text-[#6AA8A0] hover:text-[#3D7A72] transition-colors">
+          className="ml-auto text-xs text-[#8FAE96] hover:text-[#4B6355] transition-colors">
           Refresh
         </button>
       </div>
@@ -1082,9 +1345,10 @@ function AdminJobsTab({ clerkId, api }: { clerkId: string; api: string }) {
               <tbody>
                 {jobs.length === 0 ? (
                   <tr><td colSpan={7} className="px-4 py-8 text-center text-sm text-gray-300">No jobs found</td></tr>
-                ) : jobs.map(j => (
-                  <tr key={j.id} className="border-b border-gray-50 hover:bg-gray-50/50 transition-colors">
-                    <td className="px-4 py-3 text-xs text-gray-600 max-w-[120px] truncate">{j.email}</td>
+                ) : pagedJobs.map(j => (
+                  <Fragment key={j.id}>
+                  <tr className="border-b border-gray-50 hover:bg-gray-50/50 transition-colors">
+                    <td className="px-4 py-3 text-xs text-gray-600 max-w-[160px] truncate" title={j.user_label}>{j.user_label}</td>
                     <td className="px-4 py-3 text-xs text-gray-700 font-medium">{j.model_name || j.type}</td>
                     <td className="px-4 py-3 text-xs text-gray-400 max-w-[120px] truncate">{j.image_filename || '—'}</td>
                     <td className="px-4 py-3 text-xs text-gray-500 tabular-nums">
@@ -1110,8 +1374,20 @@ function AdminJobsTab({ clerkId, api }: { clerkId: string; api: string }) {
                             {acting === j.id ? <SpinIcon /> : <RetryIcon />}Retry
                           </button>
                         )}
+                        {j.status === 'done' && (
+                          <button onClick={() => toggleOutputs(j)} title="Download outputs"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-gray-500 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors border border-gray-200">
+                            <DownloadSmallIcon />Descargar
+                          </button>
+                        )}
+                        {j.status === 'done' && (
+                          <button onClick={() => handleViewOnMap(j)} disabled={acting === j.id}
+                            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors border border-[#D8E3D2] disabled:opacity-50">
+                            {acting === j.id ? <SpinIcon /> : null}Ver en mapa
+                          </button>
+                        )}
                         <button onClick={() => handleEdit(j)} disabled={acting === j.id}
-                          className="px-2 py-1.5 text-xs text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors disabled:opacity-50">
+                          className="px-2 py-1.5 text-xs text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors disabled:opacity-50">
                           Edit
                         </button>
                         <button onClick={() => handleDelete(j.id)} disabled={acting === j.id}
@@ -1121,10 +1397,46 @@ function AdminJobsTab({ clerkId, api }: { clerkId: string; api: string }) {
                       </div>
                     </td>
                   </tr>
+                  {openJob === j.id && (
+                    <tr className="bg-[#FAFBF8] border-b border-gray-100">
+                      <td colSpan={7} className="px-6 py-3">
+                        {!jobOutputs[j.id] ? (
+                          <div className="flex items-center gap-2 text-xs text-gray-400"><SpinIcon />Loading outputs...</div>
+                        ) : jobOutputs[j.id].length === 0 ? (
+                          <p className="text-xs text-gray-300">Sin archivos para descargar</p>
+                        ) : (
+                          <div className="flex flex-col gap-1.5">
+                            {jobOutputs[j.id].map((o, k) => (
+                              <div key={k} className="flex items-center gap-3 text-xs">
+                                <span className="text-gray-700 font-medium truncate max-w-[480px]">{o.label}</span>
+                                <span className="text-gray-400 tabular-nums">{o.file_size_bytes ? fmtBytes(o.file_size_bytes) : ''}</span>
+                                <a href={o.download_url!} target="_blank" rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-gray-200 text-gray-500 hover:text-[#4B6355] hover:bg-white">
+                                  <DownloadSmallIcon />Descargar
+                                </a>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 ))}
               </tbody>
             </table>
           </div>
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between px-4 py-3 border-t border-gray-100">
+              <p className="text-xs text-gray-400">Page {curPage} of {totalPages} — {jobs.length} jobs</p>
+              <div className="flex gap-1">
+                <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={curPage === 1}
+                  className="px-3 py-1 text-xs border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-40 bg-white">← Prev</button>
+                <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={curPage === totalPages}
+                  className="px-3 py-1 text-xs border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-40 bg-white">Next →</button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -1225,13 +1537,19 @@ function AllImagesTab({ clerkId, api }: { clerkId: string; api: string }) {
     { key: null,              label: 'Actions' },
   ]
 
+  async function downloadImageFile(imageId: string) {
+    const r = await fetch(`${api}/superadmin/images/${imageId}/download-url`, { headers: { 'x-clerk-id': clerkId } })
+    const d = await r.json()
+    if (d.url) window.open(d.url, '_blank')
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-3 flex-wrap">
         {['', 'ready', 'processing', 'failed'].map(s => (
           <button key={s} onClick={() => { setFilter(s); setPage(1) }}
             className={`text-xs px-3 py-1.5 rounded-xl font-medium border transition-colors ${
-              filter === s ? 'bg-[#3D7A72] text-white border-[#3D7A72]' : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
+              filter === s ? 'bg-[#4B6355] text-white border-[#4B6355]' : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
             }`}>
             {s || 'All'}
           </button>
@@ -1240,9 +1558,9 @@ function AllImagesTab({ clerkId, api }: { clerkId: string; api: string }) {
           <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-300"><SearchIcon /></div>
           <input value={search} onChange={e => { setSearch(e.target.value); setPage(1) }}
             placeholder="Search filename or user..."
-            className="pl-8 pr-3 py-1.5 text-xs border border-gray-200 rounded-xl w-56 focus:outline-none focus:border-[#6AA8A0]" />
+            className="pl-8 pr-3 py-1.5 text-xs border border-gray-200 rounded-xl w-56 focus:outline-none focus:border-[#8FAE96]" />
         </div>
-        <button onClick={() => { setLoading(true); fetchImages() }} className="ml-auto text-xs text-[#6AA8A0] hover:text-[#3D7A72]">Refresh</button>
+        <button onClick={() => { setLoading(true); fetchImages() }} className="ml-auto text-xs text-[#8FAE96] hover:text-[#4B6355]">Refresh</button>
       </div>
 
       {loading ? (
@@ -1266,7 +1584,7 @@ function AllImagesTab({ clerkId, api }: { clerkId: string; api: string }) {
                   <tr><td colSpan={8} className="px-4 py-8 text-center text-sm text-gray-300">No images found</td></tr>
                 ) : paged.map(img => (
                   <tr key={img.id} className="border-b border-gray-50 hover:bg-gray-50/50 transition-colors">
-                    <td className="px-4 py-3 text-xs text-gray-600 max-w-[120px] truncate">{img.email}</td>
+                    <td className="px-4 py-3 text-xs text-gray-600 max-w-[120px] truncate">{img.email || img.username || '—'}</td>
                     <td className="px-4 py-3 text-xs text-gray-700 font-medium max-w-[160px] truncate">{img.filename}</td>
                     <td className="px-4 py-3 text-xs text-gray-400 whitespace-nowrap">{img.file_size_bytes ? fmtBytes(img.file_size_bytes) : '—'}</td>
                     <td className="px-4 py-3 text-xs text-gray-500 tabular-nums">{img.area_ha ? img.area_ha.toFixed(1) : '—'}</td>
@@ -1279,13 +1597,19 @@ function AllImagesTab({ clerkId, api }: { clerkId: string; api: string }) {
                       <div className="flex items-center gap-1">
                         {img.status === 'ready' && (
                           <button onClick={() => handleViewOnMap(img)} title="View on map"
-                            className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors">
+                            className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
                             <MapPinIcon />
                           </button>
                         )}
                         {img.status === 'ready' && (
+                          <button onClick={() => downloadImageFile(img.id)} title="Download"
+                            className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
+                            <DownloadSmallIcon />
+                          </button>
+                        )}
+                        {img.status === 'ready' && (
                           <button onClick={() => setTransformTarget(img)} title="Transform"
-                            className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors">
+                            className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
                             <ReprojIcon />
                           </button>
                         )}
@@ -1328,18 +1652,18 @@ function AllImagesTab({ clerkId, api }: { clerkId: string; api: string }) {
             <label className="block text-xs font-medium text-gray-500 mb-1">New EPSG (optional)</label>
             <input value={transformForm.new_epsg} onChange={e => setTransformForm(f => ({ ...f, new_epsg: e.target.value }))}
               placeholder={transformTarget.epsg || 'e.g. 32721'}
-              className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm mb-4 focus:outline-none focus:border-[#6AA8A0]" />
+              className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm mb-4 focus:outline-none focus:border-[#8FAE96]" />
             <label className="block text-xs font-medium text-gray-500 mb-1">New resolution, meters (optional)</label>
             <input value={transformForm.new_resolution_x} onChange={e => setTransformForm(f => ({ ...f, new_resolution_x: e.target.value }))}
               placeholder="e.g. 0.1" type="number" step="any"
-              className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm mb-5 focus:outline-none focus:border-[#6AA8A0]" />
+              className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm mb-5 focus:outline-none focus:border-[#8FAE96]" />
             <div className="flex gap-3">
               <button onClick={() => setTransformTarget(null)} disabled={transforming}
                 className="flex-1 px-4 py-2.5 border border-gray-200 text-gray-600 rounded-xl text-sm hover:bg-gray-50 transition-colors disabled:opacity-50">
                 Cancel
               </button>
               <button onClick={handleTransformSubmit} disabled={transforming || (!transformForm.new_epsg && !transformForm.new_resolution_x)}
-                className="flex-1 px-4 py-2.5 bg-[#3D7A72] text-white rounded-xl text-sm hover:bg-[#2A5750] transition-colors font-medium disabled:opacity-50 flex items-center justify-center gap-2">
+                className="flex-1 px-4 py-2.5 bg-[#4B6355] text-white rounded-xl text-sm hover:bg-[#405448] transition-colors font-medium disabled:opacity-50 flex items-center justify-center gap-2">
                 {transforming ? <><SpinIcon />Starting...</> : 'Transform'}
               </button>
             </div>
@@ -1351,7 +1675,7 @@ function AllImagesTab({ clerkId, api }: { clerkId: string; api: string }) {
 }
 
 // ── Tab: All Vectors ──────────────────────────────────────────────────────────
-type VectorSortKey = 'filename' | 'email' | 'file_size_bytes' | 'epsg' | 'status' | 'created_at'
+type VectorSortKey = 'filename' | 'email' | 'file_size_bytes' | 'area_ha' | 'epsg' | 'status' | 'created_at'
 
 function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
   const [vectors, setVectors]   = useState<AdminVector[]>([])
@@ -1433,11 +1757,18 @@ function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
     { key: 'email',           label: 'User' },
     { key: 'filename',        label: 'Filename' },
     { key: 'file_size_bytes', label: 'Size' },
+    { key: 'area_ha',         label: 'Area (ha)' },
     { key: 'epsg',            label: 'EPSG' },
     { key: 'status',          label: 'Status' },
     { key: 'created_at',      label: 'Created' },
     { key: null,              label: 'Actions' },
   ]
+
+  async function downloadVectorFile(vectorId: string) {
+    const r = await fetch(`${api}/superadmin/vectors/${vectorId}/download-url`, { headers: { 'x-clerk-id': clerkId } })
+    const d = await r.json()
+    if (d.url) window.open(d.url, '_blank')
+  }
 
   return (
     <div className="space-y-4">
@@ -1445,7 +1776,7 @@ function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
         {['', 'ready', 'processing', 'failed'].map(s => (
           <button key={s} onClick={() => { setFilter(s); setPage(1) }}
             className={`text-xs px-3 py-1.5 rounded-xl font-medium border transition-colors ${
-              filter === s ? 'bg-[#3D7A72] text-white border-[#3D7A72]' : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
+              filter === s ? 'bg-[#4B6355] text-white border-[#4B6355]' : 'bg-white text-gray-500 border-gray-200 hover:border-gray-300'
             }`}>
             {s || 'All'}
           </button>
@@ -1454,9 +1785,9 @@ function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
           <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-300"><SearchIcon /></div>
           <input value={search} onChange={e => { setSearch(e.target.value); setPage(1) }}
             placeholder="Search filename or user..."
-            className="pl-8 pr-3 py-1.5 text-xs border border-gray-200 rounded-xl w-56 focus:outline-none focus:border-[#6AA8A0]" />
+            className="pl-8 pr-3 py-1.5 text-xs border border-gray-200 rounded-xl w-56 focus:outline-none focus:border-[#8FAE96]" />
         </div>
-        <button onClick={() => { setLoading(true); fetchVectors() }} className="ml-auto text-xs text-[#6AA8A0] hover:text-[#3D7A72]">Refresh</button>
+        <button onClick={() => { setLoading(true); fetchVectors() }} className="ml-auto text-xs text-[#8FAE96] hover:text-[#4B6355]">Refresh</button>
       </div>
 
       {loading ? (
@@ -1477,12 +1808,13 @@ function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
               </tr></thead>
               <tbody>
                 {paged.length === 0 ? (
-                  <tr><td colSpan={7} className="px-4 py-8 text-center text-sm text-gray-300">No vectors found</td></tr>
+                  <tr><td colSpan={8} className="px-4 py-8 text-center text-sm text-gray-300">No vectors found</td></tr>
                 ) : paged.map(vec => (
                   <tr key={vec.id} className="border-b border-gray-50 hover:bg-gray-50/50 transition-colors">
-                    <td className="px-4 py-3 text-xs text-gray-600 max-w-[120px] truncate">{vec.email}</td>
+                    <td className="px-4 py-3 text-xs text-gray-600 max-w-[120px] truncate">{vec.email || vec.username || '—'}</td>
                     <td className="px-4 py-3 text-xs text-gray-700 font-medium max-w-[160px] truncate">{vec.filename}</td>
                     <td className="px-4 py-3 text-xs text-gray-400 whitespace-nowrap">{vec.file_size_bytes ? fmtBytes(vec.file_size_bytes) : '—'}</td>
+                    <td className="px-4 py-3 text-xs text-gray-500 tabular-nums">{vec.area_ha ? vec.area_ha.toFixed(1) : '—'}</td>
                     <td className="px-4 py-3 text-xs text-gray-400 font-mono">{vec.epsg || '—'}</td>
                     <td className="px-4 py-3">
                       <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusCfg[vec.status] || 'bg-gray-100 text-gray-500'}`}>{vec.status}</span>
@@ -1492,13 +1824,19 @@ function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
                       <div className="flex items-center gap-1">
                         {vec.status === 'ready' && (
                           <button onClick={() => handleViewOnMap(vec)} title="View on map"
-                            className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors">
+                            className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
                             <MapPinIcon />
                           </button>
                         )}
                         {vec.status === 'ready' && (
+                          <button onClick={() => downloadVectorFile(vec.id)} title="Download"
+                            className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
+                            <DownloadSmallIcon />
+                          </button>
+                        )}
+                        {vec.status === 'ready' && (
                           <button onClick={() => setTransformTarget(vec)} title="Transform"
-                            className="p-1.5 text-gray-400 hover:text-[#3D7A72] hover:bg-[#EEF7F6] rounded-lg transition-colors">
+                            className="p-1.5 text-gray-400 hover:text-[#4B6355] hover:bg-[#F4F6F1] rounded-lg transition-colors">
                             <ReprojIcon />
                           </button>
                         )}
@@ -1541,14 +1879,14 @@ function AllVectorsTab({ clerkId, api }: { clerkId: string; api: string }) {
             <label className="block text-xs font-medium text-gray-500 mb-1">New EPSG</label>
             <input value={transformEpsg} onChange={e => setTransformEpsg(e.target.value)}
               placeholder={transformTarget.epsg || 'e.g. 32721'}
-              className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm mb-5 focus:outline-none focus:border-[#6AA8A0]" />
+              className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm mb-5 focus:outline-none focus:border-[#8FAE96]" />
             <div className="flex gap-3">
               <button onClick={() => { setTransformTarget(null); setTransformEpsg('') }} disabled={transforming}
                 className="flex-1 px-4 py-2.5 border border-gray-200 text-gray-600 rounded-xl text-sm hover:bg-gray-50 transition-colors disabled:opacity-50">
                 Cancel
               </button>
               <button onClick={handleTransformSubmit} disabled={transforming || !transformEpsg}
-                className="flex-1 px-4 py-2.5 bg-[#3D7A72] text-white rounded-xl text-sm hover:bg-[#2A5750] transition-colors font-medium disabled:opacity-50 flex items-center justify-center gap-2">
+                className="flex-1 px-4 py-2.5 bg-[#4B6355] text-white rounded-xl text-sm hover:bg-[#405448] transition-colors font-medium disabled:opacity-50 flex items-center justify-center gap-2">
                 {transforming ? <><SpinIcon />Starting...</> : 'Transform'}
               </button>
             </div>
@@ -1611,7 +1949,7 @@ function RequestsTab({ clerkId, api }: { clerkId: string; api: string }) {
                     <span className="text-xs text-gray-400">{r.user_email}</span>
                   </div>
                   <div className="flex items-center gap-1.5 mb-1.5">
-                    <span className="text-xs font-semibold text-[#3D7A72] bg-[#EEF7F6] px-2 py-0.5 rounded-full">{r.model_name}</span>
+                    <span className="text-xs font-semibold text-[#4B6355] bg-[#F4F6F1] px-2 py-0.5 rounded-full">{r.model_name}</span>
                     <span className="text-xs text-gray-400">{fmtDate(r.created_at)}</span>
                   </div>
                   {r.message && (
@@ -1622,7 +1960,7 @@ function RequestsTab({ clerkId, api }: { clerkId: string; api: string }) {
                   <button
                     onClick={() => handleAction(r.id, 'approve')}
                     disabled={acting === r.id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#3D7A72] hover:bg-[#2A5750] text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-50">
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#4B6355] hover:bg-[#405448] text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-50">
                     {acting === r.id ? <SpinIcon /> : <CheckIcon />}Approve
                   </button>
                   <button
@@ -1655,7 +1993,7 @@ function RequestsTab({ clerkId, api }: { clerkId: string; api: string }) {
                   </div>
                 </div>
                 <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
-                  r.status === 'approved' ? 'bg-[#EEF7F6] text-[#3D7A72]' : 'bg-red-50 text-red-500'
+                  r.status === 'approved' ? 'bg-[#F4F6F1] text-[#4B6355]' : 'bg-red-50 text-red-500'
                 }`}>{r.status}</span>
               </div>
             ))}
@@ -1729,16 +2067,16 @@ function LimitsTab({ clerkId, api }: { clerkId: string; api: string }) {
                 <td className="px-4 py-3">
                   <input value={edits[t.tier]?.storage ?? ''} placeholder="unlimited"
                     onChange={e => setEdits(prev => ({ ...prev, [t.tier]: { ...prev[t.tier], storage: e.target.value } }))}
-                    className="w-28 border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:border-[#6AA8A0]" />
+                    className="w-28 border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:border-[#8FAE96]" />
                 </td>
                 <td className="px-4 py-3">
                   <input value={edits[t.tier]?.jobs ?? ''} placeholder="unlimited"
                     onChange={e => setEdits(prev => ({ ...prev, [t.tier]: { ...prev[t.tier], jobs: e.target.value } }))}
-                    className="w-28 border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:border-[#6AA8A0]" />
+                    className="w-28 border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:border-[#8FAE96]" />
                 </td>
                 <td className="px-4 py-3">
                   <button onClick={() => save(t.tier)} disabled={saving === t.tier}
-                    className="text-xs font-medium px-3 py-1.5 rounded-lg bg-[#3D7A72] text-white hover:bg-[#2A5750] transition-colors disabled:opacity-50">
+                    className="text-xs font-medium px-3 py-1.5 rounded-lg bg-[#4B6355] text-white hover:bg-[#405448] transition-colors disabled:opacity-50">
                     {saving === t.tier ? 'Saving...' : 'Save'}
                   </button>
                 </td>
@@ -1772,7 +2110,7 @@ function SystemTab({ clerkId, api }: { clerkId: string; api: string }) {
       <div className="flex items-center justify-between">
         <p className="text-xs text-gray-400">{checkedAt ? `Checked ${checkedAt.toLocaleTimeString()}` : ''}</p>
         <button onClick={check} disabled={loading}
-          className="text-xs text-[#6AA8A0] hover:text-[#3D7A72] transition-colors disabled:opacity-50">
+          className="text-xs text-[#8FAE96] hover:text-[#4B6355] transition-colors disabled:opacity-50">
           {loading ? 'Checking...' : 'Recheck'}
         </button>
       </div>
@@ -1782,9 +2120,9 @@ function SystemTab({ clerkId, api }: { clerkId: string; api: string }) {
             <div className="flex items-center justify-between mb-1">
               <p className="text-sm font-medium text-gray-900">{s.name}</p>
               <span className={`inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full font-medium ${
-                s.up ? 'bg-[#EEF7F6] text-[#3D7A72]' : 'bg-red-50 text-red-500'
+                s.up ? 'bg-[#F4F6F1] text-[#4B6355]' : 'bg-red-50 text-red-500'
               }`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${s.up ? 'bg-[#3D7A72]' : 'bg-red-500'}`} />
+                <span className={`w-1.5 h-1.5 rounded-full ${s.up ? 'bg-[#4B6355]' : 'bg-red-500'}`} />
                 {s.up ? 'Up' : 'Down'}
               </span>
             </div>
@@ -1880,7 +2218,7 @@ function DatabaseTab({ clerkId, api }: { clerkId: string; api: string }) {
             {tables.map(t => (
               <button key={t.name} onClick={() => { setSelected(t.name); setEditingCell(null) }}
                 className={`w-full text-left px-4 py-2.5 text-sm flex items-center justify-between transition-colors ${
-                  selected === t.name ? 'bg-[#EEF7F6] text-[#3D7A72] font-medium' : 'text-gray-600 hover:bg-gray-50'
+                  selected === t.name ? 'bg-[#F4F6F1] text-[#4B6355] font-medium' : 'text-gray-600 hover:bg-gray-50'
                 }`}>
                 <span className="truncate flex items-center gap-1.5">
                   {t.name}
@@ -1926,15 +2264,15 @@ function DatabaseTab({ clerkId, api }: { clerkId: string; api: string }) {
                         const editableCol = data.editable && c !== 'id' && c !== '_owner_email'
                         return (
                           <td key={c}
-                            className={`px-3 py-2 text-xs text-gray-600 whitespace-nowrap max-w-[240px] ${editableCol ? 'cursor-pointer hover:bg-[#EEF7F6]' : ''} ${isEditing ? '' : 'truncate'}`}
+                            className={`px-3 py-2 text-xs text-gray-600 whitespace-nowrap max-w-[240px] ${editableCol ? 'cursor-pointer hover:bg-[#F4F6F1]' : ''} ${isEditing ? '' : 'truncate'}`}
                             title={editableCol ? 'Click to edit' : cell(row[c])}
                             onClick={() => { if (editableCol && !isEditing) { setEditingCell({ row: i, col: c }); setEditValue(cell(row[c]) === '—' ? '' : cell(row[c])) } }}>
                             {isEditing ? (
                               <div className="flex items-center gap-1">
                                 <input autoFocus value={editValue} onChange={e => setEditValue(e.target.value)}
                                   onKeyDown={e => { if (e.key === 'Enter') saveCell(i); if (e.key === 'Escape') setEditingCell(null) }}
-                                  className="border border-[#6AA8A0] rounded px-1.5 py-0.5 text-xs w-full min-w-[120px]" />
-                                <button onClick={() => saveCell(i)} disabled={saving} className="text-[#3D7A72] flex-shrink-0"><CheckIcon /></button>
+                                  className="border border-[#8FAE96] rounded px-1.5 py-0.5 text-xs w-full min-w-[120px]" />
+                                <button onClick={() => saveCell(i)} disabled={saving} className="text-[#4B6355] flex-shrink-0"><CheckIcon /></button>
                                 <button onClick={() => setEditingCell(null)} className="text-gray-400 flex-shrink-0"><XIcon /></button>
                               </div>
                             ) : cell(row[c])}
@@ -1999,26 +2337,32 @@ export default function AdminPage() {
   }
 
   return (
-    <div className="w-full">
+    <div className="flex min-h-screen">
+      {/* Superadmin sidebar — separate from the client nav, with a way out */}
+      <aside className="w-56 flex-shrink-0 flex flex-col sticky top-0 h-screen py-5 px-3"
+        style={{ background: 'linear-gradient(180deg, #1E3835 0%, #162B28 100%)' }}>
+        <a href="/dashboard"
+          className="flex items-center justify-center gap-2 text-xs font-medium text-white/80 hover:text-white bg-white/10 hover:bg-white/15 rounded-xl px-3 py-2.5 mb-5 transition-colors">
+          ← Salir de superadmin
+        </a>
+        <p className="text-[10px] font-semibold tracking-widest uppercase text-[#8FAE96] px-3 mb-2">Superadmin</p>
+        <nav className="flex flex-col gap-0.5">
+          {TABS.map(t => (
+            <button key={t.key} onClick={() => setTab(t.key)}
+              className={`cursor-pointer flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-left transition-colors ${
+                tab === t.key ? 'bg-[#4B6355]/40 text-white font-medium' : 'text-white/55 hover:text-white hover:bg-white/10'
+              }`}>
+              <span className={tab === t.key ? 'text-[#D8E3D2]' : 'text-white/40'}>{t.icon}</span>
+              {t.label}
+            </button>
+          ))}
+        </nav>
+      </aside>
+
+      <div className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8">
       {/* Header */}
       <div className="mb-6">
-        <p className="text-xs font-medium tracking-widest uppercase text-[#6AA8A0] mb-1">Superadmin</p>
-        <h1 className="text-2xl font-semibold text-[#1C1C1C]">Admin Panel</h1>
-        <p className="text-gray-400 mt-1 text-sm">Full system control — manage models, users, and jobs</p>
-      </div>
-
-      {/* Tabs */}
-      <div className="flex items-center gap-1 mb-6 bg-white rounded-2xl p-1.5 border border-gray-100 shadow-sm w-fit">
-        {TABS.map(t => (
-          <button key={t.key} onClick={() => setTab(t.key)}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${
-              tab === t.key
-                ? 'bg-[#3D7A72] text-white shadow-sm'
-                : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'
-            }`}>
-            {t.icon}{t.label}
-          </button>
-        ))}
+        <h1 className="text-2xl font-semibold text-[#1C1C1C]">{TABS.find(t => t.key === tab)?.label}</h1>
       </div>
 
       {/* Tab content */}
@@ -2032,6 +2376,7 @@ export default function AdminPage() {
       {tab === 'system'    && <SystemTab      clerkId={user!.id} api={API} />}
       {tab === 'database'  && <DatabaseTab    clerkId={user!.id} api={API} />}
       {tab === 'limits'    && <LimitsTab      clerkId={user!.id} api={API} />}
+      </div>
     </div>
   )
 }

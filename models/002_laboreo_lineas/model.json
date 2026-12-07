@@ -4,5 +4,25 @@
   "slug": "laboreo-lineas",
   "pipeline_type": "hough_lines",
   "runner": "workers/ml/runners/hough_lines.py",
-  "gcs_weights_prefix": "models/e084ce03-7fdb-42f5-bd92-52e8372a27d9/"
+  "gcs_weights_prefix": "models/e084ce03-7fdb-42f5-bd92-52e8372a27d9/",
+  "output_types": [
+    "geojson",
+    "shapefile",
+    "raster_cog"
+  ],
+  "note": "2026-09-08, seventh pass: client asked to bring the lines/skeleton raster back as a real output (previously internal-only, per an earlier explicit instruction to drop it) — now converted to a 3857 COG and registered (is_visualizable=true, layer_type='raster'), alongside the existing transectas (points: dist + CD_USO_SOLO + GE_ABREV when the AOI shapefile has them) and rodal (per-polygon stats) GeoJSON+Shapefile pairs. Also fixed the CD_USO_SOLO field going missing/empty: classic Shapefile/.dbf field names cap at 10 chars, and real client shapefiles truncate it to CD_USO_SOL — the runner now resolves either variant and renames it to the full CD_USO_SOLO in the GeoJSON (the Shapefile deliverable itself still shows CD_USO_SOL, truncated by the format on write regardless of the in-memory column name — inherent to .shp, not fixable in code). Earlier passes (2026-09-07): fixed map visualization (GeoJSON for map + Shapefile for download, since the map only renders GeoJSON), fixed shapefile-internal filenames to use image_name instead of the job UUID, fixed the EPSG/GSD fidelity bug (downloads the original upload, not the reprojected 3857 COG, for the Hough measurements themselves), fixed the nearest-neighbor direction to match run_model.py, rewrote the per-cell orientation filtering, dropped the stats grid.",
+  "source_server_path": {
+    "server": "gpu-jupyter-models-ai (GCP ai-models-jupyter)",
+    "base": "/var/www/myflaskapp/model/0_ModelDevelopment/",
+    "weights": "07_MdP_Laboreo/4_training_model/model.h5",
+    "means": "07_MdP_Laboreo/3_train_array/normdata_meanarray.npy",
+    "stds": "07_MdP_Laboreo/3_train_array/normdata_stdarray.npy"
+  },
+  "trained_at": "2024-04-06 13:26",
+  "weights_md5": {
+    "weights": "f052b8b45808174233c190ecface0d77",
+    "means": "8d299cf015418725090ce1f2644fdffb",
+    "stds": "ab056d0433fafaf452c9748112aed7f3"
+  },
+  "weights_verified_against_gcs": "2026-11-04"
 }

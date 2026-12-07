@@ -20,6 +20,13 @@ echo "TIMBERMAP — Deploy API"
 echo "========================================"
 
 echo ""
+echo "→ Creando queue raster-ingest-trigger (idempotente)..."
+gcloud tasks queues create raster-ingest-trigger \
+  --location=${REGION} --project=${PROJECT} \
+  --max-concurrent-dispatches=2 --max-dispatches-per-second=5 \
+  2>/dev/null || echo "  Queue ya existe, ok"
+
+echo ""
 echo "→ Building imagen Docker..."
 gcloud builds submit \
   --tag ${IMAGE} \

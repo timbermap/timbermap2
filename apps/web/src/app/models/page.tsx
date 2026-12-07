@@ -17,20 +17,32 @@ interface PublicModel {
 
 const OUTPUT_LABELS: Record<string, string> = {
   raster_cog: 'Raster COG', geojson: 'GeoJSON', shapefile: 'Shapefile', csv: 'CSV',
+  vector_tiles: 'Vector tiles',
 }
 
 type Tier = 'all' | 'free' | 'pro'
 
 export default function ModelCatalogPage() {
-  const { isSignedIn, isLoaded } = useUser()
+  const { user, isSignedIn, isLoaded } = useUser()
   const [models, setModels] = useState<PublicModel[] | null>(null)
   const [search, setSearch] = useState('')
   const [tier, setTier] = useState<Tier>('all')
+  const [orgRole, setOrgRole] = useState<string | null>(null)
+  const isMember = orgRole === 'member'
 
   useEffect(() => {
     const API = process.env.NEXT_PUBLIC_API_URL || 'https://timbermap-api-tjrp7tcqaa-uc.a.run.app'
     fetch(`${API}/public/models`).then(r => r.ok ? r.json() : []).then(setModels).catch(() => setModels([]))
   }, [])
+
+  useEffect(() => {
+    if (!user) return
+    const API = process.env.NEXT_PUBLIC_API_URL || 'https://timbermap-api-tjrp7tcqaa-uc.a.run.app'
+    fetch(`${API}/account/me`, { headers: { 'x-clerk-id': user.id } })
+      .then(r => r.ok ? r.json() : null)
+      .then(d => setOrgRole(d?.org_role ?? null))
+      .catch(() => {})
+  }, [user])
 
   const q = search.trim().toLowerCase()
   const filtered = (models || []).filter(m => {
@@ -48,14 +60,23 @@ export default function ModelCatalogPage() {
     <div className="min-h-screen bg-[#F7F8F6]">
       <nav className="border-b border-gray-100 bg-white">
         <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
-          <Link href={isSignedIn ? '/dashboard' : '/'} className="font-semibold text-[#2C5F45] text-lg tracking-wide">
-            Timbermap
+          <Link href={isSignedIn ? '/dashboard' : '/'} className="flex items-center">
+            <svg width="150" height="36" viewBox="0 0 300 72" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <g transform="translate(2,1) scale(1.35)">
+                <path d="M20 4C12 4 6 10 6 18c0 11 14 18 14 18s14-7 14-18c0-8-6-14-14-14Z" fill="#4B6355"/>
+                <circle cx="20" cy="13.5" r="4.3" fill="#8FAE96"/>
+                <circle cx="14.5" cy="21.5" r="3.6" fill="#8FAE96"/>
+                <circle cx="25.5" cy="21.5" r="3.6" fill="#8FAE96"/>
+              </g>
+              <text x="68" y="28" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="26" fontWeight="700" letterSpacing="2" fill="#223027">TIMBERMAP</text>
+              <text x="68" y="46" fontFamily="'Plus Jakarta Sans',system-ui,sans-serif" fontSize="12" fontWeight="400" fill="#8FAE96">Powered by Forestech Uy</text>
+            </svg>
           </Link>
           {isLoaded && (isSignedIn ? (
             <div className="flex items-center gap-4">
-              <Link href="/dashboard/catalog"
+              <Link href={isMember ? '/dashboard' : '/dashboard/catalog'}
                 className="inline-flex items-center gap-1.5 text-sm text-gray-500 hover:text-[#2C5F45] transition-colors">
-                ← Back to your catalog
+                {isMember ? '← Back to dashboard' : '← Back to your catalog'}
               </Link>
               <UserButton />
             </div>
@@ -69,8 +90,8 @@ export default function ModelCatalogPage() {
       </nav>
 
       <div className="max-w-6xl mx-auto px-6 py-12">
-        <p className="text-xs font-semibold tracking-widest uppercase text-[#6AA8A0] mb-2">AI Models</p>
-        <h1 className="text-3xl font-semibold text-[#1A2624] mb-2">Model Catalog</h1>
+        <p className="text-xs font-semibold tracking-widest uppercase text-[#8FAE96] mb-2">AI Models</p>
+        <h1 className="text-3xl font-semibold text-[#223027] mb-2">Model Catalog</h1>
         <p className="text-gray-500 max-w-xl mb-10">
           Every model Timbermap runs on your imagery — what it detects, what resolution it needs,
           and what it hands back. Every plantation is different — if you need something specific,
@@ -79,7 +100,7 @@ export default function ModelCatalogPage() {
 
         {models === null ? (
           <div className="flex items-center gap-2 text-gray-400 py-16 justify-center text-sm">
-            <span className="w-4 h-4 border-2 border-[#3D7A72] border-t-transparent rounded-full animate-spin" />
+            <span className="w-4 h-4 border-2 border-[#4B6355] border-t-transparent rounded-full animate-spin" />
             Loading models...
           </div>
         ) : (
@@ -95,7 +116,7 @@ export default function ModelCatalogPage() {
                 placeholder="Search models by name, sensor, or use case..."
                 value={search}
                 onChange={e => setSearch(e.target.value)}
-                className="w-full pl-10 pr-10 py-2.5 border border-gray-200 rounded-xl text-sm text-gray-700 bg-white focus:outline-none focus:border-[#6AA8A0] focus:ring-2 focus:ring-[#6AA8A0]/10 transition-all placeholder-gray-400"
+                className="w-full pl-10 pr-10 py-2.5 border border-gray-200 rounded-xl text-sm text-gray-700 bg-white focus:outline-none focus:border-[#8FAE96] focus:ring-2 focus:ring-[#8FAE96]/10 transition-all placeholder-gray-400"
               />
               {search && (
                 <button onClick={() => setSearch('')}
@@ -114,7 +135,7 @@ export default function ModelCatalogPage() {
               ] as const).map(f => (
                 <button key={f.key} onClick={() => setTier(f.key)}
                   className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                    tier === f.key ? 'bg-[#3D7A72] text-white' : 'text-gray-500 hover:bg-gray-50'
+                    tier === f.key ? 'bg-[#4B6355] text-white' : 'text-gray-500 hover:bg-gray-50'
                   }`}>
                   {f.label}
                 </button>
@@ -126,7 +147,7 @@ export default function ModelCatalogPage() {
             <div className="bg-white rounded-2xl border border-dashed border-gray-200 px-6 py-16 text-center">
               <p className="text-gray-400 text-sm">No models match your search.</p>
               <button onClick={() => { setSearch(''); setTier('all') }}
-                className="text-xs text-[#3D7A72] hover:underline mt-2 font-medium">Clear filters</button>
+                className="text-xs text-[#4B6355] hover:underline mt-2 font-medium">Clear filters</button>
             </div>
           ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -140,18 +161,18 @@ export default function ModelCatalogPage() {
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
                   )}
                   <span className={`absolute top-3 left-3 text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full ${
-                    m.is_free ? 'bg-[#3D7A72] text-white' : 'bg-white/90 text-[#96814A]'
+                    m.is_free ? 'bg-[#4B6355] text-white' : 'bg-white/90 text-[#96814A]'
                   }`}>
                     {m.is_free ? 'Free' : 'Pro'}
                   </span>
                 </div>
                 <div className="p-5">
-                  <h2 className="text-sm font-semibold text-[#1A2624] mb-1 group-hover:text-[#3D7A72] transition-colors">
+                  <h2 className="text-sm font-semibold text-[#223027] mb-1 group-hover:text-[#4B6355] transition-colors">
                     {m.name}
                   </h2>
                   <p className="text-xs text-gray-500 leading-relaxed line-clamp-2 mb-3">{m.description}</p>
                   {(m.required_gsd_cm || m.image_type_note) && (
-                    <p className="text-xs text-[#6AA8A0] font-medium mb-2">
+                    <p className="text-xs text-[#8FAE96] font-medium mb-2">
                       {m.required_gsd_cm && <span>{m.required_gsd_cm}cm/px</span>}
                       {m.required_gsd_cm && m.image_type_note && ' · '}
                       {m.image_type_note}
@@ -172,6 +193,17 @@ export default function ModelCatalogPage() {
         </>
         )}
       </div>
+
+      <footer className="border-t border-gray-100 py-6">
+        <div className="max-w-6xl mx-auto px-6 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-gray-400">© 2026 Forestech Uruguay SRL</p>
+          <div className="flex items-center gap-4 text-xs text-gray-400">
+            <Link href="/license" className="hover:text-[#4B6355] transition-colors">License Terms</Link>
+            <Link href="/eula" className="hover:text-[#4B6355] transition-colors">EULA</Link>
+            <Link href="/privacy" className="hover:text-[#4B6355] transition-colors">Privacy</Link>
+          </div>
+        </div>
+      </footer>
     </div>
   )
 }

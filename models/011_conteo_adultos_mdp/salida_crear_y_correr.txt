@@ -1,0 +1,5 @@
+model_id=49fb8b8e-7d5f-4b77-8093-695cee7c3b82
+  weights -> gs://timbermap-data/models/49fb8b8e-7d5f-4b77-8093-695cee7c3b82/weights.h5 (23704256 bytes, md5 40c8cc6b2069cb5df888427457a873cd)
+  means -> gs://timbermap-data/models/49fb8b8e-7d5f-4b77-8093-695cee7c3b82/means.npy (134 bytes, md5 ca4b198cc8e256b2e78fb197112e64c5)
+  stds -> gs://timbermap-data/models/49fb8b8e-7d5f-4b77-8093-695cee7c3b82/stds.npy (134 bytes, md5 92cf46444ecd392beb96f27c1b0b6eda)
+job={"job_id":"cfe92bcf-0aa2-43d9-9503-dc1ad5467847","status":"queued","model_id":"49fb8b8e-7d5f-4b77-8093-695cee7c3b82"}

@@ -28,7 +28,7 @@ echo "→ Creando/actualizando Cloud Run Job..."
 gcloud run jobs update ${JOB_NAME} \
   --image ${IMAGE} \
   --region ${REGION} \
-  --memory 16Gi \
+  --memory 32Gi \
   --cpu 8 \
   --task-timeout 86400 \
   --max-retries 0 \
@@ -40,7 +40,7 @@ gcloud run jobs update ${JOB_NAME} \
 gcloud run jobs create ${JOB_NAME} \
   --image ${IMAGE} \
   --region ${REGION} \
-  --memory 16Gi \
+  --memory 32Gi \
   --cpu 8 \
   --task-timeout 86400 \
   --max-retries 0 \

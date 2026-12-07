@@ -3,7 +3,7 @@ import json
 import time
 import requests as http_requests
 from datetime import timedelta
-from fastapi import FastAPI, HTTPException, Response, Header
+from fastapi import FastAPI, HTTPException, Response, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from google.cloud import storage
 import google.auth.transport.requests
@@ -16,9 +16,11 @@ from webhooks import router as webhook_router
 from stats import router as stats_router
 from superadmin import router as superadmin_router, models_router
 from account import router as account_router
+from annotation import router as annotation_router
+from annotation_round import router as annotation_round_router
 
 from database import (
-    ensure_user, get_user_id, get_conn, get_quota_status,
+    ensure_user, get_user_id, get_conn, get_tiles_conn, TilesBusy, get_quota_status,
     insert_image, insert_vector,
     get_images, get_vectors, get_jobs,
     insert_job,
@@ -29,11 +31,14 @@ from database import (
     insert_job_ml,
     get_job_outputs,
     delete_job,
+    ensure_is_public_column,
+    reconcile_stale_raster_ingest_jobs,
 )
 from tasks import (
     enqueue_raster_ingest, enqueue_vector_ingest,
     enqueue_raster_transform, enqueue_vector_transform,
     enqueue_ml_job, enqueue_raster_analysis,
+    run_raster_ingest_job,
 )
 
 load_dotenv()
@@ -45,6 +50,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:3000",
         "https://timbermap.com",
+        "https://www.timbermap.com",
         "https://app.timbermap.com",
         "https://new.timbermap.com",
         "https://timbermap-web-tjrp7tcqaa-uc.a.run.app",
@@ -60,6 +66,8 @@ app.include_router(stats_router, prefix="/stats", tags=["stats"])
 app.include_router(superadmin_router)
 app.include_router(models_router)
 app.include_router(account_router)
+app.include_router(annotation_router)
+app.include_router(annotation_round_router)
 
 CLEANUP_WORKER_URL = os.getenv("CLEANUP_WORKER_URL", "https://timbermap-cleanup-worker-tjrp7tcqaa-uc.a.run.app")
 CLEANUP_INTERNAL_SECRET = os.getenv("CLEANUP_INTERNAL_SECRET")
@@ -81,6 +89,22 @@ def cleanup_worker_headers() -> dict:
     return headers
 
 
+RASTER_WORKER_URL = os.getenv("RASTER_WORKER_URL", "https://timbermap-raster-worker-tjrp7tcqaa-uc.a.run.app")
+
+
+def raster_worker_headers() -> dict:
+    """OIDC identity token for calling the raster worker directly (it's
+    IAM-restricted to this service account, --no-allow-unauthenticated)."""
+    headers = {}
+    try:
+        auth_req = google.auth.transport.requests.Request()
+        token = google.oauth2.id_token.fetch_id_token(auth_req, RASTER_WORKER_URL)
+        headers["Authorization"] = f"Bearer {token}"
+    except Exception as e:
+        print(f"Failed to fetch OIDC token for raster worker: {e}")
+    return headers
+
+
 GCS_BUCKET = os.getenv("GCS_BUCKET", "timbermap-data")
 
 
@@ -95,8 +119,14 @@ class SignedUrlRequest(BaseModel):
     filename: str
     content_type: str
     clerk_id: str
-    email: str
-    username: str
+    # Optional: Clerk's client-side user object can transiently have an
+    # empty emailAddresses array (seen in production — a real account,
+    # "laboreomdp", hit this and got a hard 422 on every upload attempt).
+    # ensure_user() is only a fallback for a user row that doesn't exist yet
+    # anyway — an existing user doesn't need email/username re-sent on
+    # every upload.
+    email: Optional[str] = None
+    username: Optional[str] = None
     file_type: str = "raster"
     filesize: Optional[int] = 0
 
@@ -107,6 +137,15 @@ class ConfirmUploadRequest(BaseModel):
     filesize: Optional[int] = 0
     file_type: str = "raster"
     file_id: Optional[str] = None
+    # Set only when the client confirmed a downsample after /upload/check-size
+    # flagged this file as too large to convert at native resolution — see
+    # enqueue_raster_ingest. Never affects the original upload, only the
+    # COG/thumbnail/display artifacts generated for map viewing.
+    target_resolution_m: Optional[float] = None
+
+
+class CheckUploadSizeRequest(BaseModel):
+    gcs_path: str
 
 class TransformImageRequest(BaseModel):
     clerk_id: str
@@ -129,6 +168,7 @@ class RunModelRequest(BaseModel):
     clerk_id: str
     model_id: str
     image_id: str
+    image_id_2: Optional[str] = None
     vector_id: Optional[str] = None
     params: Optional[dict] = None
 
@@ -146,7 +186,13 @@ def health():
 def get_signed_url(req: SignedUrlRequest):
     try:
         import uuid as _uuid
-        ensure_user(req.clerk_id, req.email, req.username)
+        if req.email and req.username:
+            ensure_user(req.clerk_id, req.email, req.username)
+        elif not get_user_id(req.clerk_id):
+            raise HTTPException(
+                status_code=400,
+                detail="Account not fully loaded yet — refresh the page and try again.",
+            )
 
         quota = get_quota_status(req.clerk_id)
         if quota and quota["storage_limit_gb"] is not None:
@@ -182,6 +228,47 @@ def get_signed_url(req: SignedUrlRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/upload/check-size")
+def check_upload_size(req: CheckUploadSizeRequest):
+    """Header-only size check (no download) run right after the raw file
+    lands in GCS, before /upload/confirm triggers the heavy ingest — lets
+    the frontend ask the client to confirm a downsample instead of just
+    rejecting an oversized file. Proxies to the raster worker, which has
+    the GDAL/rasterio setup for reading via /vsigs/.
+
+    One retry on failure: this worker is capped at max-instances=3, so a
+    burst of concurrent uploads/transforms can transiently leave "no
+    available instance" for this call specifically — that's a should-retry
+    condition, not a real failure, and giving up here silently costs the
+    client the whole downsample offer (falls back to the old hard
+    rejection in ingest_job.py instead)."""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            r = http_requests.post(
+                f"{RASTER_WORKER_URL}/check-size",
+                json={"gcs_path": req.gcs_path},
+                headers=raster_worker_headers(), timeout=60,
+            )
+            r.raise_for_status()
+            return r.json()
+        except http_requests.HTTPError as e:
+            last_exc = e
+            body = e.response.text if e.response is not None else str(e)
+            status = e.response.status_code if e.response is not None else 500
+            if attempt == 0 and status in (404, 429, 500, 503):
+                time.sleep(2)
+                continue
+            raise HTTPException(status_code=status, detail=body)
+        except Exception as e:
+            last_exc = e
+            if attempt == 0:
+                time.sleep(2)
+                continue
+            raise HTTPException(status_code=500, detail=str(e))
+    raise HTTPException(status_code=500, detail=str(last_exc))
+
+
 @app.post("/upload/confirm")
 def confirm_upload(req: ConfirmUploadRequest):
     try:
@@ -193,7 +280,8 @@ def confirm_upload(req: ConfirmUploadRequest):
             job_id = insert_job(user_id, "raster_ingest", {
                 "image_id": str(file_id), "gcs_path": req.gcs_path, "filename": req.filename
             })
-            enqueue_raster_ingest(str(job_id), str(file_id), req.gcs_path, req.filename, req.clerk_id)
+            enqueue_raster_ingest(str(job_id), str(file_id), req.gcs_path, req.filename, req.clerk_id,
+                                   target_resolution_m=req.target_resolution_m)
         else:
             file_id = insert_vector(user_id, req.filename, req.gcs_path, req.filesize)
             job_id = insert_job(user_id, "vector_ingest", {
@@ -203,6 +291,35 @@ def confirm_upload(req: ConfirmUploadRequest):
         return {"file_id": str(file_id), "job_id": str(job_id), "status": "queued"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def require_internal_secret(x_internal_secret: str = Header(None, alias="x-internal-secret")) -> None:
+    if not CLEANUP_INTERNAL_SECRET or x_internal_secret != CLEANUP_INTERNAL_SECRET:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+class TriggerRasterIngestRequest(BaseModel):
+    job_id: str
+    image_id: str
+    gcs_path: str
+    filename: str
+    clerk_id: str = ""
+    target_resolution_m: Optional[float] = None
+
+
+@app.post("/internal/trigger-raster-ingest", dependencies=[Depends(require_internal_secret)])
+def trigger_raster_ingest(req: TriggerRasterIngestRequest):
+    """Cloud Tasks calls this once a slot on the raster-ingest-trigger queue
+    frees up (max-concurrent-dispatches caps how many run at once — see
+    enqueue_raster_ingest in tasks.py) and this actually starts the Cloud
+    Run Job execution. Kept as a separate near-instant endpoint rather than
+    doing the ingest itself here, since this service is publicly reachable
+    (--allow-unauthenticated) and can't hold a request open for a
+    multi-minute/hour ingest the way the internal-only workers do."""
+    reconcile_stale_raster_ingest_jobs()
+    run_raster_ingest_job(req.job_id, req.image_id, req.gcs_path, req.filename, req.clerk_id,
+                           target_resolution_m=req.target_resolution_m)
+    return {"triggered": True, "job_id": req.job_id}
 
 
 # ── Images ────────────────────────────────────────────────────────────────────
@@ -525,19 +642,27 @@ def create_vector_from_aoi(req: AoiRequest):
 
 @app.get("/vectors/{vector_id}/tiles/{z}/{x}/{y}")
 def vector_tiles(vector_id: str, z: int, x: int, y: int, clerk_id: str):
-    user_id = get_user_id(clerk_id)
-    if not user_id:
-        raise HTTPException(status_code=403, detail="Not authorized")
-    vectors = get_vectors(user_id)
-    vec = next((v for v in vectors if str(v["id"]) == vector_id), None)
-    if not vec:
-        raise HTTPException(status_code=403, detail="Not authorized or not found")
-
+    # Tile requests come in bursts (a vector layer loads dozens of z/x/y
+    # tiles in parallel) and this instance's Postgres connection ceiling is
+    # small — a dedicated pool (get_tiles_conn(), separate from the
+    # one every other endpoint shares) means a tile burst can only ever
+    # exhaust its own small slice, not starve uploads/job-listing/etc. One
+    # connection covers both the ownership check and the MVT query, instead
+    # of the get_user_id() + get_vectors() round trips this used to make
+    # against the main pool before even reaching here.
     table = f"vec_{vector_id.replace('-', '_')}"
 
+    conn = None
     try:
-        conn = get_db_conn()
+        conn = get_tiles_conn()
         cur  = conn.cursor()
+        cur.execute("""
+            SELECT v.id FROM vectors v JOIN users u ON u.id = v.owner_id
+            WHERE v.id = %s AND u.clerk_id = %s
+        """, (vector_id, clerk_id))
+        if not cur.fetchone():
+            raise HTTPException(status_code=403, detail="Not authorized or not found")
+
         cur.execute(f"""
             SELECT ST_AsMVT(tile, 'layer', 4096, 'geom') AS mvt
             FROM (
@@ -559,7 +684,6 @@ def vector_tiles(vector_id: str, z: int, x: int, y: int, clerk_id: str):
         """, (z, x, y, z, x, y))
         row = cur.fetchone()
         cur.close()
-        conn.close()
 
         mvt_data = bytes(row["mvt"]) if row and row["mvt"] else b""
         return Response(
@@ -570,8 +694,119 @@ def vector_tiles(vector_id: str, z: int, x: int, y: int, clerk_id: str):
                 "Cache-Control": "public, max-age=3600",
             }
         )
+    except HTTPException:
+        raise
+    except TilesBusy:
+        return Response(status_code=503, headers={"Retry-After": "2", "Access-Control-Allow-Origin": "*"})
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# (output_id, clerk_id) → fila de job_outputs ya autorizada, 60 s. Evita repetir
+# el JOIN de permiso en cada uno de las decenas de tiles que pide el mapa.
+_JOB_OUTPUT_TILE_AUTH: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+@app.get("/job-outputs/{output_id}/tiles/{z}/{x}/{y}")
+def job_output_tiles(output_id: str, z: int, x: int, y: int, clerk_id: str):
+    """Same MVT-serving mechanism as /vectors/{id}/tiles, but for job
+    outputs stored in the 'job_vectors' schema (e.g. the crown-count grid) —
+    job_outputs has no owner_id of its own, so permission is checked via
+    job_outputs.job_id -> jobs.owner_id instead of the vectors table.
+
+    Uses the dedicated tiles pool (get_tiles_conn()), not the main
+    one — see its docstring. The ownership check runs on the same
+    connection as the MVT query, one checkout per request."""
+    conn = None
+    try:
+        conn = get_tiles_conn()   # espera conexión libre en vez de fallar (ver database.py)
+        cur  = conn.cursor()
+        hit = _JOB_OUTPUT_TILE_AUTH.get((output_id, clerk_id))
+        if hit and hit[0] > time.time():
+            out = hit[1]
+        else:
+            cur.execute("""
+                SELECT jo.id, jo.job_id, jo.layer_type, jo.gcs_path, jo.output_type
+                FROM job_outputs jo
+                JOIN jobs j ON j.id = jo.job_id
+                JOIN users u ON u.id = j.owner_id
+                WHERE jo.id = %s AND u.clerk_id = %s
+            """, (output_id, clerk_id))
+            out = cur.fetchone()
+            if not out:
+                raise HTTPException(status_code=403, detail="Not authorized or not found")
+            out = dict(out)
+            if len(_JOB_OUTPUT_TILE_AUTH) > 5000:
+                _JOB_OUTPUT_TILE_AUTH.clear()
+            _JOB_OUTPUT_TILE_AUTH[(output_id, clerk_id)] = (time.time() + 60, out)
+
+        # gcs_path holds the bare job_vectors table name for outputs created
+        # after this endpoint stopped assuming one tiled layer per job (a job
+        # can now have both the count grid and a raw-points layer) — rows from
+        # before that still have gcs_path empty, so fall back to the original
+        # job_id-derived grid table name for those.
+        table = out.get("gcs_path") or f"grid_{str(out['job_id']).replace('-', '_')}"
+
+        # Raw detection points have no natural per-tile cap the way grid cells
+        # do (a grid is at most a few thousand cells for the whole image; a
+        # point layer can be 200k+ features) — at low zoom, one tile can cover
+        # the entire image, so cap rows per tile or a wide-zoom view ships the
+        # whole point cloud in one response. Plain LIMIT, no ORDER BY — an
+        # ORDER BY random() here has to sort every matching row on every tile
+        # request, which for a wide low-zoom tile over a 200k+ row table is
+        # expensive. The rows themselves are pre-shuffled on disk at write
+        # time (see blob_detection.py), so a cheap unordered LIMIT already
+        # returns an unbiased spread instead of one dense corner.
+        row_limit_clause = "LIMIT 5000" if out.get("output_type") == "points_tiles" else ""
+
+        cur.execute(f"""
+            SELECT ST_AsMVT(tile, 'layer', 4096, 'geom') AS mvt
+            FROM (
+                SELECT
+                    ST_AsMVTGeom(
+                        ST_Transform(geometry, 3857),
+                        ST_TileEnvelope(%s, %s, %s),
+                        4096, 64, true
+                    ) AS geom,
+                    *
+                FROM "job_vectors"."{table}"
+                WHERE geometry IS NOT NULL
+                  AND ST_Intersects(
+                      ST_Transform(geometry, 3857),
+                      ST_TileEnvelope(%s, %s, %s)
+                  )
+                {row_limit_clause}
+            ) tile
+            WHERE geom IS NOT NULL
+        """, (z, x, y, z, x, y))
+        row = cur.fetchone()
+        cur.close()
+
+        mvt_data = bytes(row["mvt"]) if row and row["mvt"] else b""
+        return Response(
+            content=mvt_data,
+            media_type="application/x-protobuf",
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "public, max-age=3600",
+            }
+        )
+    except HTTPException:
+        raise
+    except TilesBusy:
+        return Response(status_code=503, headers={"Retry-After": "2", "Access-Control-Allow-Origin": "*"})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        # Always return the connection to the pool, including on a query
+        # failure — this used to only run on the success path, so any
+        # exception here leaked a connection until Python's GC happened to
+        # collect it, compounding exactly the pool-exhaustion failure above.
+        if conn is not None:
+            conn.close()
 
 
 # ── Jobs ──────────────────────────────────────────────────────────────────────
@@ -591,13 +826,14 @@ def list_jobs(clerk_id: str):
             j.input_params, j.summary,
             j.started_at, j.finished_at, j.created_at,
             m.name  AS model_name,
+            m.pipeline_type AS pipeline_type,
             i.filename AS image_filename,
             v.filename AS vector_filename
         FROM jobs j
         LEFT JOIN models m  ON m.id  = j.model_id
         LEFT JOIN images i  ON i.id  = j.input_image_id
         LEFT JOIN vectors v ON v.id  = j.input_vector_id
-        WHERE j.owner_id = %s
+        WHERE j.owner_id = %s AND j.deleted_at IS NULL
         ORDER BY j.created_at DESC
         LIMIT 200
     """, (str(user_id),))
@@ -681,6 +917,48 @@ def remove_job(job_id: str, clerk_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _validate_image_for_model(model: dict, image: dict, label: str = "The selected image"):
+    """Raises HTTPException if image doesn't meet model's declared band/
+    resolution requirements. Shared between the primary image and (for
+    two-image models like change detection) the second image."""
+    min_bands = model.get("min_bands")
+    if min_bands and image.get("num_bands") is not None and image["num_bands"] < min_bands:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This model requires at least {min_bands} bands (e.g. RGB+NIR) — "
+                   f"{label.lower()} only has {image['num_bands']}.",
+        )
+
+    required_gsd = model.get("required_gsd_cm")
+    if required_gsd:
+        image_gsd_cm = _image_gsd_cm(image)
+        # Finer imagery than required is fine (more detail, not less) —
+        # only block when the image is meaningfully coarser than what the
+        # model was designed for.
+        if image_gsd_cm and image_gsd_cm > float(required_gsd) * 1.5:
+            raise HTTPException(
+                status_code=400,
+                detail=f"This model requires imagery at ~{required_gsd}cm/px or finer — "
+                       f"{label.lower()} is ~{image_gsd_cm:.0f}cm/px, too coarse to process reliably.",
+            )
+
+
+def _image_gsd_cm(image: dict) -> Optional[float]:
+    """Average pixel size in cm, converting degrees to meters for
+    geographic-CRS images (pixel_size_x/y is stored in the source file's
+    native CRS units, which is only meters if it was already projected)."""
+    px, py = image.get("pixel_size_x"), image.get("pixel_size_y")
+    if px is None or py is None:
+        return None
+    if image.get("epsg") == "4326":
+        import math
+        lat = ((image.get("bbox_miny") or 0) + (image.get("bbox_maxy") or 0)) / 2
+        m_per_deg_lat = 111320.0
+        m_per_deg_lon = 111320.0 * math.cos(math.radians(lat))
+        px, py = px * m_per_deg_lon, py * m_per_deg_lat
+    return (px + py) / 2 * 100
+
+
 @app.post("/jobs/run-model")
 def run_model(req: RunModelRequest):
     """Enqueues an inference job. Routes to raster or ML worker based on model type."""
@@ -708,18 +986,33 @@ def run_model(req: RunModelRequest):
         if isinstance(required_input, str):
             try: required_input = json.loads(required_input)
             except Exception: required_input = None
-        if required_input and not req.vector_id:
+        if required_input and required_input.get("required", True) is not False and not req.vector_id:
             raise HTTPException(
                 status_code=400,
                 detail=f"This model requires a {required_input.get('label', 'vector')} input",
             )
+
+        # Reject up front if the image doesn't meet the model's declared
+        # band/resolution requirements — instead of queuing a job that a
+        # worker would either crash on or silently produce garbage from.
+        image = get_image_by_id(req.image_id)
+        if not image:
+            raise HTTPException(status_code=404, detail="Image not found")
+        _validate_image_for_model(model, image, label="The selected image")
+
+        if model.get("requires_second_image"):
+            if not req.image_id_2:
+                raise HTTPException(status_code=400, detail="This model requires two images to compare")
+            image_2 = get_image_by_id(req.image_id_2)
+            if not image_2:
+                raise HTTPException(status_code=404, detail="Second image not found")
+            _validate_image_for_model(model, image_2, label="The second image")
 
         # If a vector is being used (AOI or required input), reject up front
         # if it doesn't even overlap the image — instead of queuing a job
         # that would just clip to nothing and fail (or silently no-op) deep
         # inside the worker.
         if req.vector_id:
-            image = get_image_by_id(req.image_id)
             img_bbox = None
             if image and all(image.get(k) is not None for k in ["bbox_minx", "bbox_miny", "bbox_maxx", "bbox_maxy"]):
                 img_bbox = [image["bbox_minx"], image["bbox_miny"], image["bbox_maxx"], image["bbox_maxy"]]
@@ -756,6 +1049,8 @@ def run_model(req: RunModelRequest):
                 image_id=req.image_id,
                 params=raster_params,
                 clerk_id=req.clerk_id,
+                pipeline_type=model.get("pipeline_type", ""),
+                image_id_2=req.image_id_2 if model.get("requires_second_image") else None,
             )
         else:
             enqueue_ml_job(
@@ -786,12 +1081,21 @@ def list_job_outputs(job_id: str, clerk_id: str):
 
     client = storage.Client()
     bucket = client.bucket(GCS_BUCKET)
+    api_url = os.getenv("API_PUBLIC_URL", "https://timbermap-api-tjrp7tcqaa-uc.a.run.app")
 
     result = []
     for out in outputs:
         item = dict(out)
         if item.get('created_at'):
             item['created_at'] = item['created_at'].isoformat()
+
+        # A vector_tiles output lives in PostGIS, not GCS — no gcs_path to
+        # sign, and it's viewed via the tile endpoint instead of a view_url.
+        if out.get('layer_type') == 'vector_tiles':
+            item['download_url'] = None
+            item['tiles_url'] = f"{api_url}/job-outputs/{out['id']}/tiles/{{z}}/{{x}}/{{y}}?clerk_id={clerk_id}"
+            result.append(item)
+            continue
 
         try:
             item['download_url'] = bucket.blob(out['gcs_path']).generate_signed_url(
@@ -890,12 +1194,13 @@ def get_layers(clerk_id: str):
                         float(img["bbox_maxx"]), float(img["bbox_maxy"]),
                     ]
                 layers.append({
-                    "id":      img["id"],
-                    "name":    img["filename"],
-                    "type":    "raster",
-                    "cog_url": signed_url,
-                    "epsg":    img.get("epsg"),
-                    "bbox":    bbox,
+                    "id":         img["id"],
+                    "name":       img["filename"],
+                    "type":       "raster",
+                    "cog_url":    signed_url,
+                    "epsg":       img.get("epsg"),
+                    "bbox":       bbox,
+                    "num_bands":  img.get("num_bands"),
                 })
             except Exception:
                 pass
@@ -950,12 +1255,13 @@ _PUBLIC_MODEL_SELECT = """
         m.required_gsd_cm,
         m.image_type_note,
         m.required_vector_input,
+        m.product_card,
         (SELECT gcs_path FROM model_artifacts ma
          WHERE ma.model_id = m.id AND ma.artifact_key = 'sample_image_small') AS small_path,
         (SELECT gcs_path FROM model_artifacts ma
          WHERE ma.model_id = m.id AND ma.artifact_key = 'sample_image_large') AS large_path
     FROM models m
-    WHERE m.is_active = true
+    WHERE m.is_active = true AND m.is_public = true
 """
 
 
@@ -976,7 +1282,10 @@ def _public_model_rows_to_dicts(rows):
 async def get_public_models():
     """Unauthenticated — powers the marketing Landing page's model showcase
     and the public model catalog. No per-user fields (has_access,
-    is_visible, etc.), just what's safe to show anyone."""
+    is_visible, etc.), just what's safe to show anyone. Custom
+    (is_public=false) models are excluded unconditionally here — there's no
+    user context to check an exception against on a public page."""
+    ensure_is_public_column()
     conn = get_db_conn()
     cur  = conn.cursor()
     cur.execute(_PUBLIC_MODEL_SELECT + " ORDER BY m.is_free DESC, m.name")
@@ -987,7 +1296,10 @@ async def get_public_models():
 
 @app.get("/public/models/{slug}")
 async def get_public_model_detail(slug: str):
-    """Unauthenticated — powers the public per-model detail page."""
+    """Unauthenticated — powers the public per-model detail page. Same
+    is_public exclusion as get_public_models — a direct/guessed link to a
+    custom model's slug 404s the same as a nonexistent one."""
+    ensure_is_public_column()
     conn = get_db_conn()
     cur  = conn.cursor()
     cur.execute(_PUBLIC_MODEL_SELECT + " AND m.slug = %s", (slug,))
@@ -1000,9 +1312,15 @@ async def get_public_model_detail(slug: str):
 
 @app.get("/catalog/models")
 async def get_catalog_models(x_clerk_id: str = Header(None)):
-    """All models in DB with whether this user has access and has requested upgrade."""
+    """All models in DB with whether this user has access and has requested
+    upgrade. Custom (is_public=false) models are excluded UNLESS the
+    requesting user already has a user_model_permissions row for them —
+    that's what keeps a custom model out of catalog browsing/discovery for
+    everyone else while still letting the client it was assigned to see and
+    run it (the run page reads from this same endpoint)."""
     if not x_clerk_id:
         raise HTTPException(status_code=401)
+    ensure_is_public_column()
     conn = get_db_conn()
     cur  = conn.cursor()
     cur.execute("""
@@ -1014,9 +1332,13 @@ async def get_catalog_models(x_clerk_id: str = Header(None)):
             m.pipeline_type,
             COALESCE(m.output_types, '[]'::jsonb) AS output_types,
             COALESCE(m.is_free, false) AS is_free,
+            COALESCE(m.is_public, true) AS is_public,
             m.required_vector_input,
             m.required_gsd_cm,
+            m.min_bands,
+            m.requires_second_image,
             m.image_type_note,
+            m.product_card,
             EXISTS(
                 SELECT 1 FROM user_model_permissions um
                 JOIN users u ON u.id = um.user_id
@@ -1037,8 +1359,16 @@ async def get_catalog_models(x_clerk_id: str = Header(None)):
              WHERE ma.model_id = m.id AND ma.artifact_key = 'sample_image_small') AS sample_image_path
         FROM models m
         WHERE m.is_active = true
+          AND (
+              m.is_public = true
+              OR EXISTS(
+                  SELECT 1 FROM user_model_permissions um
+                  JOIN users u ON u.id = um.user_id
+                  WHERE um.model_id = m.id AND u.clerk_id = %s
+              )
+          )
         ORDER BY m.is_free DESC, m.name
-    """, (x_clerk_id, x_clerk_id, x_clerk_id))
+    """, (x_clerk_id, x_clerk_id, x_clerk_id, x_clerk_id))
     rows = cur.fetchall()
     cur.close(); conn.close()
     bucket = storage.Client().bucket(GCS_BUCKET)
@@ -1062,6 +1392,11 @@ async def activate_free_model(
     model_id = body.get("model_id")
     conn = get_db_conn()
     cur  = conn.cursor()
+    cur.execute("SELECT org_role FROM users WHERE clerk_id = %s", (x_clerk_id,))
+    row = cur.fetchone()
+    if row and row["org_role"] == "member":
+        cur.close(); conn.close()
+        raise HTTPException(status_code=403, detail="Ask your team admin to grant you access to this model")
     # Verify model is free
     cur.execute("SELECT id FROM models WHERE id = %s AND is_free = true AND is_active = true", (model_id,))
     if not cur.fetchone():
@@ -1096,12 +1431,15 @@ async def request_upgrade(
 
     # Get user info
     cur.execute("""
-        SELECT u.id, u.email, u.username FROM users u WHERE u.clerk_id = %s
+        SELECT u.id, u.email, u.username, u.org_role FROM users u WHERE u.clerk_id = %s
     """, (x_clerk_id,))
     user = cur.fetchone()
     if not user:
         cur.close(); conn.close()
         raise HTTPException(status_code=404, detail="User not found")
+    if user["org_role"] == "member":
+        cur.close(); conn.close()
+        raise HTTPException(status_code=403, detail="Ask your team admin to grant you access to this model")
 
     # Record request in DB
     cur.execute("""

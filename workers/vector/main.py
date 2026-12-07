@@ -177,6 +177,31 @@ def table_name_for(vector_id: str) -> str:
     return f"vec_{vector_id.replace('-', '_')}"
 
 
+_fields_column_ensured = False
+
+def ensure_fields_column():
+    """Lazy schema change (no migration system in this repo) — 'fields'
+    holds the shapefile's own attribute column names, captured at ingest so
+    the run panel can tell upfront whether an uploaded shapefile has what a
+    model needs (e.g. RODAL/CD_USO_SOLO/CD_SGF for Laboreo's per-stand
+    stats) instead of only finding out after a job finishes."""
+    global _fields_column_ensured
+    if _fields_column_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE vectors ADD COLUMN IF NOT EXISTS fields jsonb")
+    conn.commit()
+    cur.close()
+    conn.close()
+    _fields_column_ensured = True
+
+
+def get_attribute_fields(gdf: gpd.GeoDataFrame) -> list:
+    geom_col = gdf.geometry.name if hasattr(gdf, "geometry") else "geometry"
+    return [c for c in gdf.columns if c != geom_col]
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 class IngestJob(BaseModel):
@@ -222,6 +247,7 @@ async def ingest_vector(job: IngestJob):
                 gdf = gdf[~gdf.geometry.is_empty & gdf.geometry.notna()]
 
             geometry_type = get_geometry_type(gdf)
+            fields = get_attribute_fields(gdf)
 
             update_job(job.job_id, "running", "Calculating area...")
             area_ha = get_area_ha(gdf)
@@ -231,6 +257,7 @@ async def ingest_vector(job: IngestJob):
             tbl = table_name_for(job.vector_id)
             push_to_postgis(gdf, "vectors", tbl)
 
+            ensure_fields_column()
             repair_note = f" ({fixed_count} geometries repaired)" if fixed_count else ""
             update_vector(
                 job.vector_id,
@@ -238,7 +265,7 @@ async def ingest_vector(job: IngestJob):
                 epsg=epsg,
                 geometry_type=geometry_type,
                 area_ha=area_ha,
-                geoserver_layer=None,
+                fields=json.dumps(fields),
             )
 
             msg = f"Ingest complete{repair_note}"
@@ -276,7 +303,7 @@ async def transform_vector(job: TransformJob):
         push_to_postgis(gdf, "vectors", tbl)
 
         update_vector(job.vector_id, status="ready", epsg=new_epsg,
-                      area_ha=area_ha, geoserver_layer=None)
+                      area_ha=area_ha)
 
         msg = f"Transform complete → EPSG:{new_epsg}"
         update_job(job.job_id, "done", msg)

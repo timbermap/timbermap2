@@ -4,11 +4,22 @@ import json
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
+import threading
 from dotenv import load_dotenv
 
 load_dotenv()
 
 _pool: psycopg2.pool.ThreadedConnectionPool | None = None
+_tiles_pool: psycopg2.pool.ThreadedConnectionPool | None = None
+
+# This instance is db-f1-micro — Postgres's own max_connections there is 25,
+# shared by every service (this API, the ml/raster/cleanup workers, Cloud
+# SQL's own admin connections) AND by every Cloud Run instance the API scales
+# to (--max-instances 10, each with its own independent in-process pool, so
+# in principle up to 10x this many). 15 + 5 leaves real headroom instead of
+# the previous 20 alone eating most of the 25 on a single instance.
+_MAIN_POOL_MAXCONN  = 15
+_TILES_POOL_MAXCONN = 5
 
 
 def _get_pool() -> psycopg2.pool.ThreadedConnectionPool:
@@ -16,7 +27,7 @@ def _get_pool() -> psycopg2.pool.ThreadedConnectionPool:
     if _pool is None:
         _pool = psycopg2.pool.ThreadedConnectionPool(
             minconn=1,
-            maxconn=20,
+            maxconn=_MAIN_POOL_MAXCONN,
             host=os.getenv("DB_HOST", "127.0.0.1"),
             port=int(os.getenv("DB_PORT", 5432)),
             dbname=os.getenv("DB_NAME", "timbermap"),
@@ -24,6 +35,42 @@ def _get_pool() -> psycopg2.pool.ThreadedConnectionPool:
             password=os.getenv("DB_PASSWORD"),
         )
     return _pool
+
+
+def _get_tiles_pool() -> psycopg2.pool.ThreadedConnectionPool:
+    """A separate, small, dedicated pool for vector-tile serving (MapLibre
+    fires dozens of parallel tile requests when a layer first loads) — on
+    its own pool, a tile burst can only ever exhaust these 5 connections,
+    never the main pool everything else (uploads, job listing, ...) depends
+    on. Doesn't raise total capacity — it isolates one bursty, low-value-per-
+    request consumer from the rest of the app; the DB itself is still capped
+    at 25 connections total, shared across every instance and service."""
+    global _tiles_pool
+    if _tiles_pool is None:
+        _tiles_pool = psycopg2.pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=_TILES_POOL_MAXCONN,
+            host=os.getenv("DB_HOST", "127.0.0.1"),
+            port=int(os.getenv("DB_PORT", 5432)),
+            dbname=os.getenv("DB_NAME", "timbermap"),
+            user=os.getenv("DB_USER", "postgres"),
+            password=os.getenv("DB_PASSWORD"),
+        )
+    return _tiles_pool
+
+
+# ThreadedConnectionPool NO espera cuando se agota: lanza PoolError → 500.
+# MapLibre pide decenas de tiles en paralelo (y FastAPI corre los endpoints
+# sync en un threadpool de ~40 hilos), así que con 5 conexiones los tiles
+# fallaban al azar. Este semáforo hace que el pedido número 6 ESPERE a que se
+# libere una conexión (hasta _TILES_WAIT_S) en vez de fallar. Se libera en
+# _PooledConn.close(). (2026-11, anotación 1d)
+_TILES_SEM = threading.BoundedSemaphore(_TILES_POOL_MAXCONN)
+_TILES_WAIT_S = 25
+
+
+class TilesBusy(Exception):
+    """No se liberó una conexión de tiles a tiempo (el endpoint responde 503)."""
 
 
 class _PooledConn:
@@ -34,10 +81,11 @@ class _PooledConn:
     __del__ is a safety net so connections are never permanently leaked if a
     caller forgets to call .close() or an exception bypasses it.
     """
-    def __init__(self, pool: psycopg2.pool.ThreadedConnectionPool, conn):
+    def __init__(self, pool: psycopg2.pool.ThreadedConnectionPool, conn, sem: threading.BoundedSemaphore | None = None):
         self._pool = pool
         self._conn = conn
         self._returned = False
+        self._sem = sem
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
@@ -51,6 +99,8 @@ class _PooledConn:
             except Exception:
                 pass
             self._pool.putconn(self._conn)
+            if self._sem is not None:
+                self._sem.release()
 
     def __del__(self):
         self.close()
@@ -68,36 +118,79 @@ def get_conn() -> _PooledConn:
     conn.cursor_factory = psycopg2.extras.RealDictCursor
     return _PooledConn(pool, conn)
 
+
+def get_tiles_conn() -> _PooledConn:
+    """Same as get_conn(), but from the small dedicated tiles pool — see
+    _get_tiles_pool() for why this exists as a separate pool at all."""
+    if not _TILES_SEM.acquire(timeout=_TILES_WAIT_S):
+        raise TilesBusy("tiles pool busy")
+    try:
+        pool = _get_tiles_pool()
+        conn = pool.getconn()
+    except Exception:
+        _TILES_SEM.release()
+        raise
+    conn.cursor_factory = psycopg2.extras.RealDictCursor
+    return _PooledConn(pool, conn, _TILES_SEM)
+
 # ── Users ────────────────────────────────────────────────────────────────────
 
 def ensure_user(clerk_id: str, email: str, username: str):
     """Upsert, used as a fallback wherever a user might not exist yet (e.g. the
     Clerk webhook hasn't landed). New users need a personal account created
-    alongside them — account_id is NOT NULL — same as webhooks.py user.created."""
+    alongside them — account_id is NOT NULL — same as webhooks.py user.created.
+
+    The insert is ON CONFLICT (clerk_id) DO NOTHING — this function can race
+    with the Clerk webhook itself landing at almost the same instant (both
+    trying to provision the same brand-new user), and clerk_id is UNIQUE.
+    Without conflict handling here, the loser of that race throws an
+    unhandled IntegrityError instead of just falling back to the row the
+    winner already created."""
+    ensure_email_nullable()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("SELECT id FROM users WHERE clerk_id = %s", (clerk_id,))
     existing = cur.fetchone()
     if existing:
-        cur.execute("UPDATE users SET email = %s WHERE clerk_id = %s RETURNING id", (email, clerk_id))
-        row = cur.fetchone()
-    else:
-        cur.execute("INSERT INTO accounts DEFAULT VALUES RETURNING id")
-        account_id = cur.fetchone()["id"]
-        cur.execute("""
-            INSERT INTO users (clerk_id, email, username, account_id)
-            VALUES (%s, %s, %s, %s)
-            RETURNING id
-        """, (clerk_id, email, username, account_id))
-        row = cur.fetchone()
+        # Only overwrite email if we actually have one — a caller with a
+        # transiently-empty client-side email (seen in production) must not
+        # blank out a real address already on file.
+        if email:
+            cur.execute("UPDATE users SET email = %s WHERE clerk_id = %s", (email, clerk_id))
+            conn.commit()
+        cur.close()
+        conn.close()
+        return existing['id']
+
+    cur.execute("INSERT INTO accounts DEFAULT VALUES RETURNING id")
+    account_id = cur.fetchone()["id"]
+    cur.execute("""
+        INSERT INTO users (clerk_id, email, username, account_id)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (clerk_id) DO NOTHING
+        RETURNING id
+    """, (clerk_id, email or None, username, account_id))
+    new_user = cur.fetchone()
+    if new_user:
         # Free models are a base entitlement, not something anyone has to
         # activate — grant them immediately so they're already active/visible.
         cur.execute("""
             INSERT INTO user_model_permissions (user_id, model_id)
             SELECT %s, id FROM models WHERE is_free = true AND is_active = true
             ON CONFLICT DO NOTHING
-        """, (row["id"],))
+        """, (new_user["id"],))
+        conn.commit()
+        cur.close()
+        conn.close()
+        return new_user['id']
+
+    # Lost the race — the webhook (or a concurrent ensure_user call) already
+    # created the row a moment earlier. The account row inserted just above
+    # is an orphan, left behind (same accepted pattern as elsewhere in this
+    # codebase, e.g. remove_teammate/leave_team's replacement accounts).
     conn.commit()
+    cur.execute("SELECT id FROM users WHERE clerk_id = %s", (clerk_id,))
+    row = cur.fetchone()
     cur.close()
     conn.close()
     return row['id']
@@ -105,6 +198,7 @@ def ensure_user(clerk_id: str, email: str, username: str):
 def get_quota_status(clerk_id: str):
     """Account-wide plan limits vs. current usage — the numbers that gate
     uploads and job runs. Returns None if the user doesn't exist."""
+    ensure_derived_size_columns()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
@@ -125,7 +219,11 @@ def get_quota_status(clerk_id: str):
     cur.execute("""
         SELECT
             (
-                (SELECT COALESCE(SUM(i.filesize), 0) FROM images  i JOIN users u2 ON u2.id = i.owner_id WHERE u2.account_id = %(aid)s) +
+                (SELECT COALESCE(SUM(i.filesize), 0)
+                        + COALESCE(SUM(i.cog_filesize), 0)
+                        + COALESCE(SUM(i.thumbnail_filesize), 0)
+                        + COALESCE(SUM(i.display_cog_filesize), 0)
+                 FROM images  i JOIN users u2 ON u2.id = i.owner_id WHERE u2.account_id = %(aid)s) +
                 (SELECT COALESCE(SUM(v.filesize), 0) FROM vectors v JOIN users u2 ON u2.id = v.owner_id WHERE u2.account_id = %(aid)s) +
                 (SELECT COALESCE(SUM(jo.file_size_bytes), 0) FROM job_outputs jo JOIN jobs j ON j.id = jo.job_id JOIN users u2 ON u2.id = j.owner_id WHERE u2.account_id = %(aid)s)
             ) AS storage_bytes,
@@ -184,13 +282,17 @@ def insert_image(owner_id, filename, gcs_path, filesize, image_id=None):
     return row['id']
 
 def get_images(owner_id):
+    # error_message (client-facing ingest failure text) is added by
+    # ensure_derived_size_columns — make sure it exists before selecting it.
+    ensure_derived_size_columns()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
         SELECT id, filename, gcs_path, epsg, num_bands,
-               area_ha, filesize, status, geoserver_layer, created_at,
+               area_ha, filesize, status, created_at,
                bbox_minx, bbox_miny, bbox_maxx, bbox_maxy,
-               pixel_size_x, pixel_size_y, has_display_cog
+               pixel_size_x, pixel_size_y, has_display_cog,
+               error_message
         FROM images WHERE owner_id = %s
         ORDER BY created_at DESC
     """, (owner_id,))
@@ -204,7 +306,7 @@ def get_image_by_id(image_id: str):
     cur = conn.cursor()
     cur.execute("""
         SELECT id, filename, gcs_path, epsg, num_bands, owner_id,
-               area_ha, filesize, status, geoserver_layer, created_at,
+               area_ha, filesize, status, created_at,
                bbox_minx, bbox_miny, bbox_maxx, bbox_maxy,
                pixel_size_x, pixel_size_y, has_display_cog
         FROM images WHERE id = %s
@@ -230,12 +332,32 @@ def insert_vector(owner_id, filename, gcs_path, filesize):
     conn.close()
     return row['id']
 
+_fields_column_ensured = False
+
+def ensure_vector_fields_column():
+    """Lazy schema change, same convention as ensure_is_public_column() —
+    'fields' holds the attribute column names of an uploaded shapefile
+    (e.g. ['RODAL', 'CD_USO_SOLO', ...]), captured at ingest time so the
+    run panel can tell a client upfront whether their shapefile has what a
+    model needs, instead of only finding out after the job finishes."""
+    global _fields_column_ensured
+    if _fields_column_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE vectors ADD COLUMN IF NOT EXISTS fields jsonb")
+    conn.commit()
+    cur.close()
+    conn.close()
+    _fields_column_ensured = True
+
 def get_vectors(owner_id):
+    ensure_vector_fields_column()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
         SELECT id, filename, gcs_path, epsg, geometry_type,
-               area_ha, filesize, status, geoserver_layer, created_at
+               area_ha, filesize, status, created_at, fields
         FROM vectors WHERE owner_id = %s
         ORDER BY created_at DESC
     """, (owner_id,))
@@ -280,7 +402,7 @@ def get_jobs(owner_id):
         SELECT id, type, status, message, input_ref, output_ref,
                model_id, input_image_id, input_vector_id, input_params, summary,
                started_at, finished_at, created_at
-        FROM jobs WHERE owner_id = %s
+        FROM jobs WHERE owner_id = %s AND deleted_at IS NULL
         ORDER BY created_at DESC
     """, (owner_id,))
     rows = cur.fetchall()
@@ -301,6 +423,112 @@ def insert_job(owner_id, job_type, input_ref):
     cur.close()
     conn.close()
     return row['id']
+
+_email_nullable_ensured = False
+
+def ensure_email_nullable():
+    """users.email is UNIQUE but was also NOT NULL — a user with no email
+    yet has nothing valid to store: '' collides with any other empty-email
+    row under the UNIQUE constraint, so NULL (exempt from UNIQUE) is the
+    only option. Idempotent — DROP NOT NULL on an already-nullable column
+    is a no-op, not an error. Mirrors the same fix in webhooks.py, which
+    has its own separate DB connection."""
+    global _email_nullable_ensured
+    if _email_nullable_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE users ALTER COLUMN email DROP NOT NULL")
+    conn.commit()
+    cur.close()
+    conn.close()
+    _email_nullable_ensured = True
+
+
+_derived_size_columns_ensured = False
+
+def ensure_derived_size_columns():
+    """cog_filesize/thumbnail_filesize/display_cog_filesize — same columns
+    workers/raster/ingest_job.py populates at ingest time; storage-usage
+    queries need them to exist regardless of which service runs first."""
+    global _derived_size_columns_ensured
+    if _derived_size_columns_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        ALTER TABLE images
+            ADD COLUMN IF NOT EXISTS cog_filesize bigint,
+            ADD COLUMN IF NOT EXISTS thumbnail_filesize bigint,
+            ADD COLUMN IF NOT EXISTS display_cog_filesize bigint,
+            ADD COLUMN IF NOT EXISTS error_message text,
+            ADD COLUMN IF NOT EXISTS error_detail text
+    """)
+    conn.commit()
+    cur.close()
+    conn.close()
+    _derived_size_columns_ensured = True
+
+
+_jobs_updated_at_ensured = False
+
+def ensure_jobs_updated_at_column():
+    global _jobs_updated_at_ensured
+    if _jobs_updated_at_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS updated_at timestamptz")
+    conn.commit()
+    cur.close()
+    conn.close()
+    _jobs_updated_at_ensured = True
+
+
+def reconcile_stale_raster_ingest_jobs(threshold_seconds: int = 1800):
+    """raster_ingest runs as a one-shot Cloud Run Job, not a shared service,
+    so there's no natural "next job starts, sweep the last one" checkpoint
+    inside the job itself the way ml-worker/raster-worker have — this runs
+    from the ingest-trigger endpoint instead, the one place called every
+    time a new ingest is about to start. Reconciles against the correlated
+    image row when possible: the ingest can finish the image successfully
+    and still get OOM-killed before writing its own final "done" (SIGKILL
+    leaves no room for cleanup code to run), so a stale "running" job isn't
+    necessarily a failed one."""
+    ensure_jobs_updated_at_column()
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, input_ref->>'image_id' AS image_id
+        FROM jobs
+        WHERE type = 'raster_ingest' AND status = 'running'
+          AND COALESCE(updated_at, started_at, created_at) < now() - (%s || ' seconds')::interval
+    """, (threshold_seconds,))
+    stale = cur.fetchall()
+    for row in stale:
+        image_status = None
+        if row["image_id"]:
+            cur.execute("SELECT status FROM images WHERE id = %s", (row["image_id"],))
+            img = cur.fetchone()
+            image_status = img["status"] if img else None
+        if image_status == "ready":
+            cur.execute("""
+                UPDATE jobs SET status='done', message=%s, finished_at=now(), updated_at=now()
+                WHERE id=%s
+            """, ("Ingest complete (recovered — image finished but the job record never closed out)", row["id"]))
+        else:
+            msg = (f"Process stopped automatically after {threshold_seconds // 60} minutes "
+                   f"with no progress update — likely a worker crash or restart. Try uploading again.")
+            cur.execute("""
+                UPDATE jobs SET status='failed', message=%s, finished_at=now(), updated_at=now()
+                WHERE id=%s
+            """, (msg, row["id"]))
+            if row["image_id"]:
+                cur.execute("UPDATE images SET status='failed' WHERE id=%s AND status != 'ready'", (row["image_id"],))
+    conn.commit()
+    cur.close()
+    conn.close()
+
 
 def insert_job_ml(owner_id: str, model_id: str, image_id: str, vector_id: str | None, params: dict):
     conn = get_conn()
@@ -324,6 +552,25 @@ def get_job_outputs(job_id: str):
     cur.close()
     conn.close()
     return [dict(r) for r in rows]
+
+def get_job_output_owned(output_id: str, owner_id):
+    """Fetches a job_output row, but only if it belongs to a job owned by
+    owner_id — job_outputs has no owner_id of its own, ownership flows
+    through job_outputs.job_id -> jobs.owner_id. Used to permission-check
+    the vector-tile endpoint the same way /vectors/{id}/tiles does for
+    user-uploaded vectors."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT jo.id, jo.job_id, jo.layer_type, jo.gcs_path, jo.output_type
+        FROM job_outputs jo
+        JOIN jobs j ON j.id = jo.job_id
+        WHERE jo.id = %s AND j.owner_id = %s
+    """, (output_id, owner_id))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return dict(row) if row else None
 
 # ── Models ───────────────────────────────────────────────────────────────────
 
@@ -382,6 +629,7 @@ def superadmin_list_users():
     """Each row is still one user, but the usage numbers (storage/counts/
     has_paid_model) are rolled up across the whole account — teammates share
     one quota/tier even though each keeps their own images/vectors/jobs."""
+    ensure_derived_size_columns()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
@@ -393,7 +641,11 @@ def superadmin_list_users():
             (SELECT COUNT(*) FROM vectors v JOIN users u2 ON u2.id = v.owner_id WHERE u2.account_id = u.account_id) AS vector_count,
             (SELECT COUNT(*) FROM jobs    j JOIN users u2 ON u2.id = j.owner_id WHERE u2.account_id = u.account_id) AS job_count,
             (
-                (SELECT COALESCE(SUM(i.filesize), 0) FROM images  i JOIN users u2 ON u2.id = i.owner_id WHERE u2.account_id = u.account_id) +
+                (SELECT COALESCE(SUM(i.filesize), 0)
+                        + COALESCE(SUM(i.cog_filesize), 0)
+                        + COALESCE(SUM(i.thumbnail_filesize), 0)
+                        + COALESCE(SUM(i.display_cog_filesize), 0)
+                 FROM images  i JOIN users u2 ON u2.id = i.owner_id WHERE u2.account_id = u.account_id) +
                 (SELECT COALESCE(SUM(v.filesize), 0) FROM vectors v JOIN users u2 ON u2.id = v.owner_id WHERE u2.account_id = u.account_id) +
                 (SELECT COALESCE(SUM(jo.file_size_bytes), 0) FROM job_outputs jo JOIN jobs j ON j.id = jo.job_id JOIN users u2 ON u2.id = j.owner_id WHERE u2.account_id = u.account_id)
             ) AS storage_bytes,
@@ -467,6 +719,24 @@ def superadmin_set_account_limits(clerk_id: str, storage_limit_gb, weekly_job_li
     conn.close()
     return row is not None
 
+def superadmin_set_account_features(clerk_id: str, teams_enabled, aliases_enabled):
+    """Per-account overrides for the Teams and Share-account (email alias)
+    features — null means 'fall back to the plan default' (enabled for
+    pro/custom, disabled for basic). Mainly for custom accounts, where the
+    feature set is negotiated per client rather than fixed by tier."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        UPDATE accounts SET teams_enabled = %s, aliases_enabled = %s
+        WHERE id = (SELECT account_id FROM users WHERE clerk_id = %s)
+        RETURNING id
+    """, (teams_enabled, aliases_enabled, clerk_id))
+    row = cur.fetchone()
+    conn.commit()
+    cur.close()
+    conn.close()
+    return row is not None
+
 def superadmin_set_plan_expiration(clerk_id: str, plan_expires_at):
     conn = get_conn()
     cur = conn.cursor()
@@ -487,7 +757,8 @@ def superadmin_get_user_detail(clerk_id: str):
 
     cur.execute("""
         SELECT u.*, a.plan AS account_plan, a.plan_expires_at, a.name AS team_name,
-               a.storage_limit_gb_override, a.weekly_job_limit_override
+               a.storage_limit_gb_override, a.weekly_job_limit_override,
+               a.teams_enabled AS teams_enabled_override, a.aliases_enabled AS aliases_enabled_override
         FROM users u JOIN accounts a ON a.id = u.account_id
         WHERE u.clerk_id = %s
     """, (clerk_id,))
@@ -502,6 +773,9 @@ def superadmin_get_user_detail(clerk_id: str):
     tier_default = cur.fetchone() or {"storage_limit_gb": None, "weekly_job_limit": None}
     user["tier_storage_limit_gb"] = tier_default["storage_limit_gb"]
     user["tier_weekly_job_limit"] = tier_default["weekly_job_limit"]
+    plan_default_features = user["account_plan"] != "basic"
+    user["teams_enabled"]   = user["teams_enabled_override"]   if user["teams_enabled_override"]   is not None else plan_default_features
+    user["aliases_enabled"] = user["aliases_enabled_override"] if user["aliases_enabled_override"] is not None else plan_default_features
 
     owner_id = user['id']
     account_id = user['account_id']
@@ -574,6 +848,7 @@ def superadmin_get_user_detail(clerk_id: str):
 # ── Superadmin — Models ──────────────────────────────────────────────────────
 
 def superadmin_list_models():
+    ensure_is_public_column()
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
@@ -593,6 +868,24 @@ def superadmin_list_models():
     cur.close()
     conn.close()
     return [dict(r) for r in rows]
+
+# No migration system in this repo — schema changes are applied lazily,
+# inline, the same way upgrade_requests's own CREATE TABLE IF NOT EXISTS
+# works elsewhere in this file. Guarded by an in-memory flag so it only
+# actually hits the DB once per process, not once per request.
+_is_public_column_ensured = False
+
+def ensure_is_public_column():
+    global _is_public_column_ensured
+    if _is_public_column_ensured:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("ALTER TABLE models ADD COLUMN IF NOT EXISTS is_public boolean NOT NULL DEFAULT true")
+    conn.commit()
+    cur.close()
+    conn.close()
+    _is_public_column_ensured = True
 
 def superadmin_create_model(data: dict):
     conn = get_conn()
@@ -626,19 +919,21 @@ def superadmin_create_model(data: dict):
     return row
 
 def superadmin_update_model(model_id: str, data: dict):
+    ensure_is_public_column()
     conn = get_conn()
     cur = conn.cursor()
     fields = []
     values = []
     allowed = ['name', 'description', 'version', 'pipeline_type',
                'inference_config', 'phase2_config', 'output_types',
-               'required_vector_input', 'required_gsd_cm', 'image_type_note',
-               'is_active', 'active']
+               'required_vector_input', 'required_gsd_cm', 'min_bands', 'requires_second_image',
+               'image_type_note', 'is_active', 'active', 'product_card',
+               'is_free', 'is_public']
     for key in allowed:
         if key in data:
             fields.append(f"{key} = %s")
             val = data[key]
-            if key in ('inference_config', 'phase2_config', 'output_types', 'required_vector_input') and isinstance(val, dict):
+            if key in ('inference_config', 'phase2_config', 'output_types', 'required_vector_input', 'product_card') and isinstance(val, (dict, list)):
                 val = json.dumps(val)
             values.append(val)
     if not fields:
@@ -869,7 +1164,7 @@ def create_team(clerk_id: str, name: str):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
-        SELECT u.id, u.account_id, a.name AS team_name, a.plan
+        SELECT u.id, u.account_id, a.name AS team_name, a.plan, a.teams_enabled
         FROM users u JOIN accounts a ON a.id = u.account_id
         WHERE u.clerk_id = %s
     """, (clerk_id,))
@@ -880,9 +1175,10 @@ def create_team(clerk_id: str, name: str):
     if me["team_name"]:
         cur.close(); conn.close()
         return False, "Already part of a team"
-    if me["plan"] == "basic":
+    teams_enabled = me["teams_enabled"] if me["teams_enabled"] is not None else me["plan"] != "basic"
+    if not teams_enabled:
         cur.close(); conn.close()
-        return False, "Upgrade your plan to create a team"
+        return False, "Teams aren't enabled on your account — contact us to enable it"
     cur.execute("UPDATE accounts SET name = %s WHERE id = %s", (name, me["account_id"]))
     cur.execute("UPDATE users SET org_role = 'admin' WHERE id = %s", (me["id"],))
     conn.commit()
@@ -907,7 +1203,10 @@ def rename_team(clerk_id: str, name: str):
 
 
 def create_team_invite(clerk_id: str, email: str, token: str, expires_at):
-    """Admin-only. Returns (invite_id, team_name) or (None, error_message)."""
+    """Admin-only. Returns (invite_id, team_name) or (None, error_message).
+    Each email can only ever be tied to one account at a time — reject if
+    it already has a pending invite anywhere (can't be invited by more than
+    one person), or if it belongs to a user who's already part of a team."""
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
@@ -919,6 +1218,19 @@ def create_team_invite(clerk_id: str, email: str, token: str, expires_at):
     if not me:
         cur.close(); conn.close()
         return None, "Only a team admin can invite"
+
+    email_norm = email.strip().lower()
+    cur.execute("SELECT id FROM team_invites WHERE lower(email) = %s AND status = 'pending'", (email_norm,))
+    if cur.fetchone():
+        cur.close(); conn.close()
+        return None, "This email already has a pending invite"
+
+    cur.execute("SELECT org_role FROM users WHERE lower(email) = %s", (email_norm,))
+    existing = cur.fetchone()
+    if existing and existing["org_role"] is not None:
+        cur.close(); conn.close()
+        return None, "This person is already part of a team"
+
     cur.execute("""
         INSERT INTO team_invites (account_id, email, invited_by, token, expires_at)
         VALUES (%s, %s, %s, %s, %s)
@@ -946,7 +1258,7 @@ def get_team_invite(token: str):
 def accept_team_invite(clerk_id: str, token: str):
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT id, account_id, status, expires_at FROM team_invites WHERE token = %s", (token,))
+    cur.execute("SELECT id, account_id, email, status, expires_at FROM team_invites WHERE token = %s", (token,))
     invite = cur.fetchone()
     if not invite:
         cur.close(); conn.close()
@@ -959,7 +1271,7 @@ def accept_team_invite(clerk_id: str, token: str):
         cur.close(); conn.close()
         return False, "This invite has expired"
     cur.execute("""
-        SELECT u.id, a.name AS team_name
+        SELECT u.id, u.email, a.name AS team_name
         FROM users u JOIN accounts a ON a.id = u.account_id
         WHERE u.clerk_id = %s
     """, (clerk_id,))
@@ -970,10 +1282,18 @@ def accept_team_invite(clerk_id: str, token: str):
     if me["team_name"]:
         cur.close(); conn.close()
         return False, "You're already part of a team — leave it first to accept a different invite"
+    if me["email"].strip().lower() != invite["email"].strip().lower():
+        cur.close(); conn.close()
+        return False, "This invite was sent to a different email address — sign in with that address to accept it"
     cur.execute(
         "UPDATE users SET account_id = %s, org_role = 'member' WHERE id = %s",
         (invite["account_id"], me["id"]),
     )
+    # Members only get the models their team admin explicitly grants them —
+    # wipe whatever they'd accumulated on their own (free-model auto-grant
+    # at signup, self-service catalog activations, approved upgrade
+    # requests) so joining a team doesn't smuggle in unreviewed access.
+    cur.execute("DELETE FROM user_model_permissions WHERE user_id = %s", (me["id"],))
     cur.execute("UPDATE team_invites SET status = 'accepted' WHERE id = %s", (invite["id"],))
     conn.commit()
     cur.close(); conn.close()
@@ -1056,7 +1376,8 @@ def get_account_info(clerk_id: str):
     cur = conn.cursor()
     cur.execute("""
         SELECT u.id, u.account_id, u.org_role, a.plan, a.plan_expires_at, a.name AS team_name,
-               a.storage_limit_gb_override, a.weekly_job_limit_override
+               a.storage_limit_gb_override, a.weekly_job_limit_override,
+               a.teams_enabled, a.aliases_enabled
         FROM users u JOIN accounts a ON a.id = u.account_id
         WHERE u.clerk_id = %s
     """, (clerk_id,))
@@ -1070,6 +1391,12 @@ def get_account_info(clerk_id: str):
     tier_default = cur.fetchone() or {"storage_limit_gb": None, "weekly_job_limit": None}
     storage_limit_gb = me["storage_limit_gb_override"] if me["storage_limit_gb_override"] is not None else tier_default["storage_limit_gb"]
     weekly_job_limit = me["weekly_job_limit_override"] if me["weekly_job_limit_override"] is not None else tier_default["weekly_job_limit"]
+    # Default: enabled for pro/custom, disabled for basic — overridable per
+    # account (mainly for custom accounts, where the feature set is
+    # negotiated per client).
+    plan_default_features = me["plan"] != "basic"
+    teams_enabled   = me["teams_enabled"]   if me["teams_enabled"]   is not None else plan_default_features
+    aliases_enabled = me["aliases_enabled"] if me["aliases_enabled"] is not None else plan_default_features
 
     cur.execute("""
         SELECT clerk_id, email, username, org_role
@@ -1104,7 +1431,11 @@ def get_account_info(clerk_id: str):
     cur.execute("""
         SELECT
             (
-                (SELECT COALESCE(SUM(i.filesize), 0) FROM images  i JOIN users u2 ON u2.id = i.owner_id WHERE u2.account_id = %(aid)s) +
+                (SELECT COALESCE(SUM(i.filesize), 0)
+                        + COALESCE(SUM(i.cog_filesize), 0)
+                        + COALESCE(SUM(i.thumbnail_filesize), 0)
+                        + COALESCE(SUM(i.display_cog_filesize), 0)
+                 FROM images  i JOIN users u2 ON u2.id = i.owner_id WHERE u2.account_id = %(aid)s) +
                 (SELECT COALESCE(SUM(v.filesize), 0) FROM vectors v JOIN users u2 ON u2.id = v.owner_id WHERE u2.account_id = %(aid)s) +
                 (SELECT COALESCE(SUM(jo.file_size_bytes), 0) FROM job_outputs jo JOIN jobs j ON j.id = jo.job_id JOIN users u2 ON u2.id = j.owner_id WHERE u2.account_id = %(aid)s)
             ) AS storage_bytes,
@@ -1135,6 +1466,8 @@ def get_account_info(clerk_id: str):
         "storage_limit_gb": storage_limit_gb,
         "weekly_job_limit": weekly_job_limit,
         "has_custom_limits": me["storage_limit_gb_override"] is not None or me["weekly_job_limit_override"] is not None,
+        "teams_enabled": teams_enabled,
+        "aliases_enabled": aliases_enabled,
         "storage_bytes": usage["storage_bytes"],
         "jobs_this_week": usage["jobs_this_week"],
         "teammates": teammates,
@@ -1200,16 +1533,27 @@ def admin_revoke_model_from_teammate(admin_clerk_id: str, teammate_clerk_id: str
 
 
 def delete_job(job_id: str, owner_id: str) -> list:
-    """Deletes a job owned by owner_id. Returns list of gcs_paths for cleanup."""
+    """Deletes a job's outputs (DB rows + returns gcs_paths for GCS cleanup)
+    and hides it from the owner. The job row itself is soft-deleted, not
+    dropped — it must still count against the account's weekly job quota,
+    otherwise a user could run a job, delete it, and repeat indefinitely to
+    bypass their tier's processing limit."""
     conn = get_conn()
     cur  = conn.cursor()
-    cur.execute("SELECT id FROM jobs WHERE id=%s AND owner_id=%s", (job_id, owner_id))
+    cur.execute("SELECT id FROM jobs WHERE id=%s AND owner_id=%s AND deleted_at IS NULL", (job_id, owner_id))
     if not cur.fetchone():
         cur.close(); conn.close()
         raise ValueError("Job not found or not authorized")
-    cur.execute("SELECT gcs_path FROM job_outputs WHERE job_id=%s", (job_id,))
-    paths = [r["gcs_path"] for r in cur.fetchall()]
+    cur.execute("SELECT gcs_path, layer_type FROM job_outputs WHERE job_id=%s", (job_id,))
+    outputs = cur.fetchall()
+    paths = [r["gcs_path"] for r in outputs]
+    # A vector_tiles output has no GCS file — it lives in its own PostGIS
+    # table (job_vectors.grid_<job_id>), which the GCS cleanup below never
+    # touches, so it has to be dropped explicitly or it's orphaned forever.
+    if any(r["layer_type"] == "vector_tiles" for r in outputs):
+        table = f"grid_{job_id.replace('-', '_')}"
+        cur.execute(f'DROP TABLE IF EXISTS "job_vectors"."{table}"')
     cur.execute("DELETE FROM job_outputs WHERE job_id=%s", (job_id,))
-    cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))
+    cur.execute("UPDATE jobs SET deleted_at = now() WHERE id=%s", (job_id,))
     conn.commit(); cur.close(); conn.close()
     return paths
